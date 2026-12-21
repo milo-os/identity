@@ -1,0 +1,62 @@
+# GoReleaser config for the milo-iam datumctl plugin.
+#
+# Publish a GitHub release for a semver tag (vX.Y.Z); the Release workflow then runs goreleaser, which builds the
+# plugin for each platform and attaches per-platform archives and checksums.txt to the release. A datumctl plugin
+# catalog entry names these exact assets, so the archive name_template must not change casually.
+#
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+version: 2
+
+project_name: milo-iam
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: milo-iam
+    main: ./cmd/milo-iam
+    binary: milo-iam
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    # The release version (the tag without its "v"), so the binary's --plugin-manifest, `version` and User-Agent
+    # report the version it was released under rather than the source's "0.0.0".
+    ldflags:
+      - -s -w
+      - -X main.pluginVersion={{ .Version }}
+
+archives:
+  - id: milo-iam
+    # The OS title-cased and amd64 as x86_64, goreleaser's common convention and the catalog's
+    # (milo-iam_Darwin_arm64, milo-iam_Linux_x86_64, ...).
+    name_template: >-
+      {{ .ProjectName }}_
+      {{- title .Os }}_
+      {{- if eq .Arch "amd64" }}x86_64
+      {{- else if eq .Arch "386" }}i386
+      {{- else }}{{ .Arch }}{{ end }}
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+
+checksum:
+  name_template: checksums.txt
+
+sboms:
+  - artifacts: archive
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
