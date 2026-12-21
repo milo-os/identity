@@ -1,12 +1,47 @@
-# repo-template
+# identity
 
-The smallest repository that passes Datum's required CI check from its first commit.
+Identity tooling for [Milo](https://github.com/milo-os/milo) and Datum Cloud. Today it holds the `iam` plugin for
+`datumctl`, which manages a project's workload identity issuers: the token issuers its workloads already have, such as a
+Kubernetes cluster, a CI platform or an identity provider. Registering an issuer lets Datum verify the tokens it
+signs. What those tokens may do is granted separately, for example by a network rule.
 
-Create a repository from this template when it has to pass `ci / Build and test` but needs no service skeleton. For a new Go service, use [service-template](https://github.com/datum-cloud/service-template) instead.
+## The `datumctl iam` plugin
 
-It holds four files:
+```bash
+# Register a Kubernetes cluster's token issuer, its public keys pasted in, and wait until it is Ready
+datumctl iam issuer create build-cluster --issuer-uri https://oidc.build.example.com \
+  --keys-file cluster-keys.json --wait
 
-- `.github/workflows/ci.yaml` calls the shared `ci-basic` workflow. That workflow finds Go, Node and Python projects and a Dockerfile, and builds and tests what it finds. Until the repository has any of those, the `run` step is all that runs. Delete the `run` line once there is real code to check.
-- `.github/CODEOWNERS` names this template's owner. When the github-org program in datum-cloud/infra creates a repository, it opens a pull request there that changes this file to name the teams declared as that repository's code owners. Merge it before the first real change.
-- `renovate.json` keeps the `ci-basic` pin and later dependencies current.
-- This README. Replace it.
+# See where it stands, and what to do next
+datumctl iam issuer show build-cluster
+```
+
+Commands act on datumctl's active project, or the one chosen with `--project`. The plugin talks to the
+`iam.miloapis.com/v1alpha1` API (`WorkloadIdentityIssuer`), so the project's control plane must serve that kind.
+
+The commands, how the plugin reaches the API, its output and exit codes, and its safety checks are in
+[`cmd/milo-iam/README.md`](cmd/milo-iam/README.md).
+
+## Install
+
+No release has been published yet, so build from source:
+
+- **With datumctl:** build the binary (below) and put `milo-iam` on your `PATH`. datumctl runs a plugin found on
+  `PATH` once you have trusted it, and says how the first time.
+- **Without datumctl:** run `bin/milo-iam` directly with `--kubeconfig` and `--project`, to reach a control plane you
+  have a kubeconfig for.
+
+## Develop
+
+```bash
+task plugin:build   # builds bin/milo-iam
+task test           # go vet, then every test with the race detector
+task lint           # golangci-lint; CI uses v2.16
+```
+
+CI runs on pull requests and on pushes to `main`. Publishing a GitHub release builds the binaries for Linux, macOS and
+Windows (see the plugin's README, "Release").
+
+## License
+
+Apache License 2.0; see [`LICENSE`](LICENSE).

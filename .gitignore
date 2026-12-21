@@ -1,0 +1,4 @@
+/bin/
+# `go build ./...` writes the plugin here when it is the only main package.
+/milo-iam
+/dist/

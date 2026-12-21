@@ -1,0 +1,21 @@
+version: '3'
+
+vars:
+  TOOL_DIR: '{{.ROOT_DIR}}/bin'
+
+tasks:
+  plugin:build:
+    desc: Build the milo-iam plugin into bin/
+    cmds:
+      - go build -o {{.TOOL_DIR}}/milo-iam ./cmd/milo-iam
+
+  test:
+    desc: Run every test with the race detector, as CI does
+    cmds:
+      - go vet ./...
+      - go test -race -count=1 ./...
+
+  lint:
+    desc: Run golangci-lint (CI uses v2.16)
+    cmds:
+      - golangci-lint run ./...
