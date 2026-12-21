@@ -1,0 +1,42 @@
+name: Release
+
+on:
+  release:
+    types: ["published"]
+
+jobs:
+  # Build and publish the milo-iam datumctl plugin as per-platform archives and checksums.txt, attached to the GitHub
+  # release. A datumctl plugin catalog entry names these assets.
+  #
+  # It runs only on `release: published`. Publishing a release in GitHub's UI creates its tag, which fires both
+  # `push: tags` and `release: published`; a job keyed on the tag would run twice at once, and two goreleaser runs
+  # would race to upload the same assets. The release event runs it once, with a release to attach the assets to.
+  #
+  # Updating the catalog entry automatically, as milo-os/ipam's release does, joins once the plugin has an entry in
+  # milo-os/cli-plugins; until then the entry is updated by hand.
+  publish-plugin:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install Syft CLI
+        run: curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sudo sh -s -- -b /usr/local/bin
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Run GoReleaser
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
