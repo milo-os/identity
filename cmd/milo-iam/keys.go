@@ -228,5 +228,5 @@ func kids(keys []keyInfo) string {
 			ids = append(ids, k.KID)
 		}
 	}
-	return strings.Join(ids, ",")
+	return printable(strings.Join(ids, ","))
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -55,7 +56,33 @@ func newTable(out io.Writer, headers ...string) *table {
 }
 
 func (t *table) row(cells ...string) {
-	_, _ = fmt.Fprintln(t.w, strings.Join(cells, "\t"))
+	printed := make([]string, len(cells))
+	for i, c := range cells {
+		printed[i] = printable(c)
+	}
+	_, _ = fmt.Fprintln(t.w, strings.Join(printed, "\t"))
+}
+
+// printable escapes, Go style, every rune strconv.IsPrint rejects: control characters (a newline, a tab, an escape
+// sequence), and invisible format characters such as bidirectional overrides. Text the API returns can come from
+// elsewhere (a key ID from the issuer's own server, a condition message, a claim's value), and printed as is, a
+// newline would split a row or forge a line of output. JSON and YAML output print the objects unchanged.
+func printable(s string) string {
+	i := strings.IndexFunc(s, func(r rune) bool { return !strconv.IsPrint(r) })
+	if i < 0 {
+		return s
+	}
+	var b strings.Builder
+	b.WriteString(s[:i])
+	for _, r := range s[i:] {
+		if strconv.IsPrint(r) {
+			b.WriteRune(r)
+			continue
+		}
+		q := strconv.QuoteRuneToASCII(r)
+		b.WriteString(q[1 : len(q)-1])
+	}
+	return b.String()
 }
 
 func (t *table) flush() error { return t.w.Flush() }

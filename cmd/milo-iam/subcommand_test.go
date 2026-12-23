@@ -56,6 +56,21 @@ func TestUnknownCommandsExitWithUsage(t *testing.T) {
 	}
 }
 
+// --help comes before other flags too: cobra doesn't otherwise know, while finding the command, that --help takes no
+// value, and took the next flag as its value.
+func TestHelpBeforeOtherFlags(t *testing.T) {
+	for _, args := range [][]string{
+		{"--help", "--kubeconfig", "kc"},
+		{"issuer", "--help", "--project", "p"},
+		{"issuer", "list", "--help", "-o", "json"},
+	} {
+		out, err := execRoot(args...)
+		if err != nil || !strings.Contains(out, "Usage:") {
+			t.Errorf("%v: %v\n%s", args, err, out)
+		}
+	}
+}
+
 func TestMistypedVerbSuggests(t *testing.T) {
 	_, err := execRoot("issuer", "lst")
 	if err == nil || !strings.Contains(err.Error(), "list") {

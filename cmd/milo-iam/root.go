@@ -22,7 +22,7 @@ func buildRoot(a *app) *cobra.Command {
 A workload identity issuer is a token issuer your workloads already have, such as
 a Kubernetes cluster, a CI platform or your identity provider, registered in a
 project so that Datum can verify the tokens it signs. What those tokens may do is
-granted separately, for example by a network rule.
+granted separately, by the services that accept them.
 
   issuer   register an issuer, read its status, rotate pasted keys, disable it
 
@@ -52,7 +52,18 @@ Output is a table by default; -o json|yaml prints the API objects, for scripts.`
 
 	root.AddCommand(newIssuerCommand(a))
 	root.AddCommand(newVersionCommand(a.io))
+	initHelpFlags(root)
 	return root
+}
+
+// initHelpFlags gives every command its --help flag now. cobra otherwise adds it only after finding the command, and
+// while finding it doesn't know that --help takes no value, so in "iam --help --kubeconfig FILE" it took --kubeconfig
+// as the value of --help and FILE as a command.
+func initHelpFlags(c *cobra.Command) {
+	c.InitDefaultHelpFlag()
+	for _, sub := range c.Commands() {
+		initHelpFlags(sub)
+	}
 }
 
 func newVersionCommand(streams IOStreams) *cobra.Command {

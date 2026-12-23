@@ -37,9 +37,13 @@ func renderExit(streams IOStreams, err error) int {
 		return exitOK
 	}
 	ce := toCLIError(err)
-	_, _ = streams.ErrOut.Write([]byte("Error: " + ce.msg + "\n"))
+	msg := ce.msg
+	if !ce.lined {
+		msg = printable(msg)
+	}
+	_, _ = streams.ErrOut.Write([]byte("Error: " + msg + "\n"))
 	if ce.fix != "" {
-		_, _ = streams.ErrOut.Write([]byte("Fix:   " + ce.fix + "\n"))
+		_, _ = streams.ErrOut.Write([]byte("Fix:   " + printable(ce.fix) + "\n"))
 	}
 	return ce.code
 }
@@ -51,8 +55,13 @@ func toCLIError(err error) *cliError {
 		return ce
 	}
 	msg := err.Error()
-	if strings.HasPrefix(msg, "unknown command") ||
-		strings.HasPrefix(msg, "unknown flag") ||
+	if strings.HasPrefix(msg, "unknown command") {
+		// cobra quotes the typed name with %q and suggests only this plugin's command names, one to a line.
+		ce := newCLIError(exitUsage, msg)
+		ce.lined = true
+		return ce
+	}
+	if strings.HasPrefix(msg, "unknown flag") ||
 		strings.HasPrefix(msg, "unknown shorthand flag") ||
 		strings.HasPrefix(msg, "accepts ") ||
 		strings.HasPrefix(msg, "requires ") ||

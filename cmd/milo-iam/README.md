@@ -2,8 +2,8 @@
 
 The IAM plugin for `datumctl`. It registers and manages a project's workload identity issuers: the token issuers
 your workloads already have, such as a Kubernetes cluster, a CI platform or your identity provider. Registering an
-issuer lets Datum verify the tokens it signs. What those tokens may do is granted separately, for example by a network
-rule.
+issuer lets Datum verify the tokens it signs. What those tokens may do is granted separately, by the services that
+accept them.
 
 It presents the `iam.miloapis.com/v1alpha1` API with the API's own nouns, so `datumctl iam issuer` acts on
 `WorkloadIdentityIssuer` objects.
@@ -17,17 +17,19 @@ task plugin:build   # or: go build -o bin/milo-iam ./cmd/milo-iam
 ## Commands
 
 ```text
-milo-iam issuer create NAME --issuer-uri URL [--discovery | --jwks-url URL | --keys-file FILE]
+milo-iam issuer create NAME --issuer-url URL [--discovery | --jwks-url URL | --keys-file FILE]
                        [--required-claim NAME=VALUE ...] [--max-token-lifetime DURATION]
-                       [--wait [--timeout DURATION]] [--dry-run]
+                       [--wait [--timeout DURATION]] [--dry-run] [--force]
 milo-iam issuer list [--watch]
 milo-iam issuer show NAME
 milo-iam issuer disable NAME [--no-wait] [--timeout DURATION]
-milo-iam issuer enable NAME [--no-wait] [--timeout DURATION]
-milo-iam issuer set-keys NAME --keys-file FILE [--no-wait] [--timeout DURATION]
+milo-iam issuer enable NAME [--no-wait] [--timeout DURATION] [--force]
+milo-iam issuer set-keys NAME --keys-file FILE [--switch-to-inline] [--no-wait] [--timeout DURATION]
 milo-iam issuer delete NAME [--yes]
 milo-iam version
 ```
+
+`--issuer-uri`, the API field's name, is accepted as the same flag as `--issuer-url`.
 
 Aliases: `issuers` for `issuer`, `ls` for `list`, `describe` for `show`, `rm` for `delete`.
 
@@ -43,19 +45,22 @@ An issuer's URL must equal its tokens' `iss` claim exactly. Its signing keys com
 | `--jwks-url URL` | a key set URL, for an issuer without a discovery document |
 | `--keys-file FILE` | public keys pasted in, as a JSON Web Key Set (`-` reads standard input) |
 
-Keys from a URL are fetched once the issuer's host is a verified Domain of the project, or, where the control plane
-supports network rules, once an enabled network rule names the issuer. Pasted keys must be updated when the issuer
-rotates them, with `issuer set-keys`.
+Keys from a URL are fetched where the control plane's key fetching is on. Where it is off, an issuer with no fetched
+keys reports `KeySourceNotSupported`; one with fetched keys keeps them until the controller's grace ends (`Ready`,
+`KeySetFetchFailed`), then reports `KeySetStale`. Either way, paste its keys with `issuer set-keys --switch-to-inline`,
+which keeps the issuer, its UID, required claims and token lifetime; paste every key the issuer signs with now, since a
+token signed by a key left out is refused. The issuer then stops following its own key rotation. Pasted keys must be
+updated when the issuer rotates them, with `issuer set-keys`.
 
 ```bash
 # A Kubernetes cluster's issuer, with its public keys pasted in
 kubectl get --raw /openid/v1/jwks > cluster-keys.json
 datumctl iam issuer create build-cluster \
-  --issuer-uri https://oidc.build.example.com --keys-file cluster-keys.json --wait
+  --issuer-url https://oidc.build.example.com --keys-file cluster-keys.json --wait
 ```
 
-`issuer create` returns once the issuer is registered, since an issuer may need a network rule before its keys are
-fetched. `--wait` waits until the controller reports on it, and fails unless it is Ready.
+`issuer create` returns once the issuer is registered. `--wait` waits until the controller reports on it, and fails
+unless it is Ready.
 
 ### Reading status
 
@@ -63,7 +68,7 @@ fetched. `--wait` waits until the controller reports on it, and fails unless it 
 material), its conditions, and what to do next, for example:
 
 ```text
-Next step:           Key fetching is idle. An enabled network rule for this issuer or a verified Domain for its host starts fetching.
+Next step:           The last refresh of its keys failed (see the Ready message). The keys from the last successful fetch stay in use until the time the Ready message gives; fix what it names before then.
 ```
 
 `issuer list --watch` prints one line each time an issuer's state changes, until interrupted.
@@ -112,10 +117,16 @@ client.
   repeats the file's content. When the API refuses a write that carries keys, the error gives the status code and
   the fields refused, never the server's message, which can repeat the keys. An empty `--keys-file` or `--jwks-url`
   is refused rather than read as unset.
-- **Rotating:** `set-keys` writes only the issuer it read. If the issuer is recreated, or its keys change, between the
-  read and the write, it changes nothing and exits 5. It fails (exit 7) when a key it sent isn't published in the
-  issuer's status. The default wait checks publication in status only: confirm the rollout to consumers before
-  switching signers (`--no-wait` skips even that check).
+- **Rotating:** `set-keys` refuses an issuer whose keys come from a URL unless `--switch-to-inline`, and then warns
+  that the issuer stops following its own rotation. It writes only the issuer it read. If the issuer is recreated, or
+  its keys change, between the read and the write, it changes nothing and exits 5. It fails (exit 7) when a key it
+  sent isn't published in the issuer's status. The default wait checks publication in status only: confirm the
+  rollout to consumers before switching signers (`--no-wait` skips even that check).
+- **One address, one enabled issuer:** `issuer create` and `issuer enable` refuse an address another enabled issuer in
+  the project already has (exit 5), naming it, since consumers leave out both of two such issuers. A disabled one is no
+  rival, so an issuer can be replaced: disable it, create the new one, then delete the old. `--force` skips the check,
+  a failed read of the issuers fails the command, and `--dry-run` checks nothing. The check reads first, so two
+  commands at once can both pass it.
 - **Deleting:** `issuer delete` asks you to type the issuer's name. Without a terminal, it refuses unless `--yes`.
   It deletes only the issuer it read, not one recreated under the same name meanwhile.
 - **Waiting:** `disable`, `enable`, `set-keys` and `create --wait` wait until the controller reports on the change
@@ -131,6 +142,10 @@ The default output is a table. `-o json` and `-o yaml` print the API objects, th
 prints YAML, or JSON with `-o json`. Data
 goes to standard output, and errors and prompts to standard error.
 
+Tables, `show`, `--watch` lines and errors print text from the API, such as a key ID from the issuer's own server or
+a condition's message, with control and invisible formatting characters escaped as in Go (a newline as `\n`), so
+none can split a row or add a line. `-o json` and `-o yaml` print it unchanged.
+
 | Code | Name | Meaning |
 |---|---|---|
 | 0 | OK | success |
@@ -138,7 +153,7 @@ goes to standard output, and errors and prompts to standard error.
 | 2 | IAM_USAGE | invalid flags or arguments, or no project |
 | 3 | IAM_FORBIDDEN | not authenticated, or not authorized |
 | 4 | IAM_NOT_FOUND | no such issuer, or the control plane doesn't serve the API |
-| 5 | IAM_CONFLICT | the name is taken, or another write undid the change while waiting |
+| 5 | IAM_CONFLICT | the name is taken, another enabled issuer has the address, or another write undid the change while waiting |
 | 6 | IAM_INVALID | the API refused the issuer |
 | 7 | IAM_NOT_READY | after a wait, the controller reports the issuer not Ready, or a key sent wasn't published |
 | 8 | IAM_UNAVAILABLE | the API couldn't be reached |

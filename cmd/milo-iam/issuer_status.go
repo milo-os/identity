@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"net/url"
 	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -15,7 +14,6 @@ const (
 	condReady          = "Ready"
 	condDomainVerified = "DomainVerified"
 	condDisabled       = "Disabled"
-	condInUse          = "InUse"
 
 	sourceDiscovery   = "Discovery"
 	sourceExplicitURL = "ExplicitURL"
@@ -69,7 +67,7 @@ func findCondition(u *unstructured.Unstructured, conditionType string) *conditio
 
 func conditions(u *unstructured.Unstructured) []condition {
 	var out []condition
-	for _, t := range []string{condReady, condDomainVerified, condInUse, condDisabled} {
+	for _, t := range []string{condReady, condDomainVerified, condDisabled} {
 		if c := findCondition(u, t); c != nil {
 			out = append(out, *c)
 		}
@@ -86,14 +84,6 @@ func source(u *unstructured.Unstructured) string {
 }
 
 func issuerURI(u *unstructured.Unstructured) string { return str(u, "spec", "oidc", "issuerUri") }
-
-func issuerHost(u *unstructured.Unstructured) string {
-	parsed, err := url.Parse(issuerURI(u))
-	if err != nil || parsed.Host == "" {
-		return issuerURI(u)
-	}
-	return parsed.Hostname()
-}
 
 func specDisabled(u *unstructured.Unstructured) bool {
 	v, _, _ := unstructured.NestedBool(u.Object, "spec", "disabled")
@@ -114,8 +104,6 @@ func cell(u *unstructured.Unstructured, conditionType string) string {
 		return "-"
 	case c.Status == "True":
 		return "True"
-	case conditionType == condInUse:
-		return c.Status
 	case c.Reason != "":
 		return c.Reason
 	default:
@@ -133,6 +121,12 @@ func readyCell(u *unstructured.Unstructured) string {
 		return "Pending"
 	}
 	return cell(u, condReady)
+}
+
+// switchStep is the command that pastes keys into an issuer whose keys come from a URL, keeping the issuer.
+func switchStep(name, again string) string {
+	return fmt.Sprintf("Switching it keeps its UID, required claims and token lifetime, and it stops following its own "+
+		"key rotation: datumctl iam issuer set-keys %s --keys-file FILE --switch-to-inline%s", name, again)
 }
 
 // nextStep says what to do about the issuer's state, or "" when nothing needs doing. Each step is safe to follow as
@@ -159,38 +153,28 @@ func nextStep(u *unstructured.Unstructured, again string) string {
 	switch ready.Reason {
 	case "DiscoveryFailed", "DiscoveryIssuerMismatch", "KeySetFetchFailed":
 		// Ready while the last keys are kept: the failed refresh comes before anything else, since the keys expire.
-		return "The last refresh of its keys failed (see the Ready message). The keys from the last successful fetch " +
+		step := "The last refresh of its keys failed (see the Ready message). The keys from the last successful fetch " +
 			"stay in use until the time the Ready message gives; fix what it names before then."
+		if ready.Reason == "KeySetFetchFailed" {
+			// Turning key fetching off reports this too, while the fetched keys last.
+			step += " Where key fetching is off, paste its keys before then. " + switchStep(name, again)
+		}
+		return step
 	case "KeysDropped":
 		return "Some keys were dropped (see the Ready message), so tokens they signed are refused."
 	}
-	if d := findCondition(u, condDomainVerified); d != nil && d.Status == "False" {
-		host := issuerHost(u)
-		if inUse := findCondition(u, condInUse); inUse != nil && inUse.Status == "True" {
-			// A rule's issuer, such as a managed cluster's, may have a host no customer can verify: point at the rule,
-			// not at a Domain. InUse is what the controller last saw, and says nothing about whether the rule is accepted.
-			return fmt.Sprintf("The controller last saw an enabled network rule for this issuer; check that the rule "+
-				"is accepted. Network joins through rules don't need a verified Domain, but features that do refuse "+
-				"its tokens, since its host %s isn't one.", host)
-		}
-		return fmt.Sprintf("Its host %s isn't a verified Domain of this project. Features that require a verified "+
-			"domain refuse its tokens; create and verify a Domain for %s if you need them.", host, host)
-	}
+	// A host that isn't a verified Domain of the project needs no step: the issuer works without one, and a provider's
+	// host, such as a managed cluster's, can't be verified by its customers. DomainVerified still shows it.
 	return ""
 }
 
 func notReadyStep(u *unstructured.Unstructured, reason, again string) string {
-	name, host := u.GetName(), issuerHost(u)
+	name := u.GetName()
 	switch reason {
-	case "NotInUse":
-		return "Key fetching is idle. An enabled network rule for this issuer or a verified Domain for its host " +
-			"starts fetching."
-	case "NoVerifiedDomain":
-		return fmt.Sprintf("Keys are fetched only once %s is a verified Domain of this project. Create a Domain "+
-			"for %s and verify it.", host, host)
 	case "KeySourceNotSupported":
-		return "This control plane doesn't fetch keys from a URL yet. Register the issuer with its public keys " +
-			"pasted instead (issuer create --keys-file)."
+		// Only an issuer with no fetched keys gets this; one whose fetched keys ran out gets KeySetStale.
+		return "This control plane doesn't fetch keys from a URL: its key fetching is off. Until it is on, the issuer " +
+			"needs its public keys pasted. " + switchStep(name, again)
 	case "NoUsableKeys":
 		if source(u) == sourceInline {
 			return fmt.Sprintf("None of the pasted keys can be used (see the Ready message). Fix the key set, then: "+
@@ -207,11 +191,10 @@ func notReadyStep(u *unstructured.Unstructured, reason, again string) string {
 	case "KeySetFetchFailed":
 		return "The key fetch failed (see the Ready message). Fix what it names; the controller retries on its own."
 	case "KeySetStale":
+		// It stays while key fetching is off, so the step covers both causes.
 		return "No key fetch has succeeded for longer than the controller keeps a key set, so the keys were cleared " +
-			"(see the Ready message). The next successful fetch restores them."
-	case "DomainsUnreadable":
-		return "This project's Domains can't be read, so the controller can't confirm the issuer's host is " +
-			"verified. If it lasts, check the project's Domains."
+			"(see the Ready message). Fix what it names, and the next successful fetch restores them. Where key " +
+			"fetching is off, there is no next fetch: paste its keys instead. " + switchStep(name, again)
 	case "Disabled":
 		return fmt.Sprintf("The issuer is disabled. To enable it: datumctl iam issuer enable %s%s", name, again)
 	}

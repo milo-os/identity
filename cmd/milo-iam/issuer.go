@@ -67,6 +67,7 @@ issuer's status, which is what every consumer of the issuer reads.`,
 func newIssuerCreateCommand(a *app) *cobra.Command {
 	var (
 		uri         string
+		uriAlias    string
 		discovery   bool
 		jwksURL     string
 		keysFile    string
@@ -75,9 +76,10 @@ func newIssuerCreateCommand(a *app) *cobra.Command {
 		dryRun      bool
 		wait        bool
 		timeout     time.Duration
+		force       bool
 	)
 	cmd := &cobra.Command{
-		Use:   "create NAME --issuer-uri URL [--discovery | --jwks-url URL | --keys-file FILE]",
+		Use:   "create NAME --issuer-url URL [--discovery | --jwks-url URL | --keys-file FILE]",
 		Short: "Register an issuer",
 		Long: `Register an issuer whose tokens the project's workloads present.
 
@@ -88,22 +90,31 @@ Where its signing keys come from, one of:
                      standard input. For an issuer Datum can't reach. Update them
                      as the issuer rotates its keys (issuer set-keys).
 
-Keys from a URL are fetched once the issuer's host is a verified Domain of the
-project, or, where the control plane supports network rules, once an enabled
-network rule names the issuer.
+Keys from a URL are fetched where the control plane's key fetching is on. Where
+it is off, an issuer with no fetched keys reports KeySourceNotSupported; one
+with fetched keys keeps them until the controller's grace ends (Ready,
+KeySetFetchFailed), then reports KeySetStale. Either way, paste its keys with
+issuer set-keys --switch-to-inline, which keeps the issuer.
 
 The command returns once the issuer is registered. --wait waits until the
-controller reports on it, and fails unless the issuer is Ready.`,
+controller reports on it, and fails unless the issuer is Ready.
+
+It refuses an address another enabled issuer in the project already has:
+consumers leave out both of two such issuers, so tokens from either stop
+working. A disabled one is no rival, so an issuer can be replaced by disabling
+it, creating the new one, then deleting the old. The check reads the project's
+issuers first, so two commands at once can both pass it.`,
 		Example: `  # A Kubernetes cluster's issuer, its public keys pasted in
   kubectl get --raw /openid/v1/jwks > cluster-keys.json
   datumctl iam issuer create build-cluster \
-    --issuer-uri https://oidc.build.example.com --keys-file cluster-keys.json --wait
+    --issuer-url https://oidc.build.example.com --keys-file cluster-keys.json --wait
 
-  # An issuer whose keys Datum fetches through its discovery document
-  datumctl iam issuer create corp-idp --issuer-uri https://login.example.com/oauth2/default
+  # A managed cluster's issuer, its keys fetched through its discovery document
+  datumctl iam issuer create prod-cluster \
+    --issuer-url https://oidc.eks.us-west-2.amazonaws.com/id/EXAMPLED539D4633E53DE1B71EXAMPLE
 
   # Accept only tokens that carry a claim value
-  datumctl iam issuer create ci --issuer-uri https://ci.example.com \
+  datumctl iam issuer create ci --issuer-url https://ci.example.com \
     --required-claim repository_owner_id=1234`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -112,10 +123,20 @@ controller reports on it, and fails unless the issuer is Ready.`,
 				return usageErrorf("invalid issuer name %q: %s", name, strings.Join(errs, "; "))
 			}
 			// An empty value, as from an unset script variable, must never change the key source asked for.
-			for flag, value := range map[string]string{"issuer-uri": uri, "jwks-url": jwksURL, "keys-file": keysFile} {
+			for flag, value := range map[string]string{"issuer-url": uri, "issuer-uri": uriAlias, "jwks-url": jwksURL,
+				"keys-file": keysFile} {
 				if cmd.Flags().Changed(flag) && value == "" {
 					return usageErrorf("--%s is empty", flag)
 				}
+			}
+			// --issuer-uri, the API field's name, is still accepted for --issuer-url.
+			switch url, alias := cmd.Flags().Changed("issuer-url"), cmd.Flags().Changed("issuer-uri"); {
+			case url && alias && uri != uriAlias:
+				return usageErrorf("--issuer-url and --issuer-uri name different addresses; give one")
+			case alias:
+				uri = uriAlias
+			case !url:
+				return usageErrorf("--issuer-url is required")
 			}
 			chosen := 0
 			for _, set := range []bool{discovery, jwksURL != "", keysFile != ""} {
@@ -163,12 +184,27 @@ controller reports on it, and fails unless the issuer is Ready.`,
 				if format != outputJSON {
 					format = outputYAML
 				}
-				return printObject(a.io.Out, format, obj.Object)
+				if err := printObject(a.io.Out, format, obj.Object); err != nil {
+					return err
+				}
+				_, err := fmt.Fprintln(a.io.ErrOut, "Dry run: nothing was sent, and no other issuer was checked for the same address.")
+				return err
 			}
 
 			ri, t, err := a.issuers()
 			if err != nil {
 				return err
+			}
+			var disabledTwin string
+			if !force {
+				list, err := ri.List(cmd.Context(), metav1.ListOptions{})
+				if err != nil {
+					return twinCheckError(err, t)
+				}
+				if twin := twinIssuer(list.Items, name, uri, true); twin != "" {
+					return twinError(twin, uri, t, "create")
+				}
+				disabledTwin = twinIssuer(list.Items, name, uri, false)
 			}
 			created, err := ri.Create(cmd.Context(), obj, metav1.CreateOptions{})
 			switch {
@@ -181,6 +217,10 @@ controller reports on it, and fails unless the issuer is Ready.`,
 				return keyWriteError(err, name, t)
 			case err != nil:
 				return classifyError(err)
+			}
+			if disabledTwin != "" {
+				_, _ = fmt.Fprintf(a.io.ErrOut, "Note: issuer %s has the same address and is disabled. While both are enabled, neither "+
+					"works: delete %s once this one replaces it.\n", printable(disabledTwin), printable(disabledTwin))
 			}
 			if !wait {
 				return a.emit(created, func() error {
@@ -215,7 +255,9 @@ controller reports on it, and fails unless the issuer is Ready.`,
 		},
 	}
 	f := cmd.Flags()
-	f.StringVar(&uri, "issuer-uri", "", "The issuer's URL, exactly as its tokens' iss claim names it (required)")
+	f.StringVar(&uri, "issuer-url", "", "The issuer's URL, exactly as its tokens' iss claim names it (required)")
+	f.StringVar(&uriAlias, "issuer-uri", "", "The same as --issuer-url")
+	_ = f.MarkHidden("issuer-uri")
 	f.BoolVar(&discovery, "discovery", false, "Fetch keys through the issuer's discovery document (the default)")
 	f.StringVar(&jwksURL, "jwks-url", "", "Fetch keys from this key set URL")
 	f.StringVar(&keysFile, "keys-file", "", `A JSON Web Key Set file holding the issuer's public keys ("-" for standard input)`)
@@ -224,7 +266,7 @@ controller reports on it, and fails unless the issuer is Ready.`,
 	f.BoolVar(&dryRun, "dry-run", false, "Print the issuer as it would be sent, and send nothing")
 	f.BoolVar(&wait, "wait", false, "Wait until the controller reports on the issuer, and fail unless it is Ready")
 	f.DurationVar(&timeout, "timeout", defaultWait, "How long --wait waits")
-	_ = cmd.MarkFlagRequired("issuer-uri")
+	f.BoolVar(&force, "force", false, "Create it even when another enabled issuer has the same address; both then stop working")
 	return cmd
 }
 
@@ -261,9 +303,9 @@ func newIssuerListCommand(a *app) *cobra.Command {
 
 READY is True, Pending while the controller hasn't reported on the latest change,
 or the reason the issuer isn't Ready. DOMAIN is True when the issuer's host is a
-verified Domain of the project, or the reason it isn't. IN USE, shown only when
-the control plane reports it, says whether an enabled network rule names the
-issuer. KEYS counts the keys the issuer publishes.
+verified Domain of the project, or the reason it isn't; an issuer works without
+one, and only features that require a verified domain read it. KEYS counts the
+keys the issuer publishes.
 
 --watch then prints one line each time an issuer's state changes, until
 interrupted.`,
@@ -303,18 +345,10 @@ interrupted.`,
 				return err
 			}
 			now := a.now()
-			inUse := anyInUse(list.Items)
-			headers := []string{"NAME", "ISSUER", "READY", "DOMAIN"}
-			if inUse {
-				headers = append(headers, "IN USE")
-			}
-			tw := newTable(a.io.Out, append(headers, "SOURCE", "KEYS", "LAST FETCH", "AGE")...)
+			tw := newTable(a.io.Out, "NAME", "ISSUER", "READY", "DOMAIN", "SOURCE", "KEYS", "LAST FETCH", "AGE")
 			for i := range list.Items {
 				u := &list.Items[i]
 				cells := []string{u.GetName(), orDash(issuerURI(u)), readyCell(u), cell(u, condDomainVerified)}
-				if inUse {
-					cells = append(cells, cell(u, condInUse))
-				}
 				tw.row(append(cells, source(u), strconv.Itoa(len(publishedKeys(str(u, "status", "keySet")))),
 					age(timeField(u, "status", "lastFetchTime"), now), age(u.GetCreationTimestamp().Time, now))...)
 			}
@@ -325,34 +359,18 @@ interrupted.`,
 	return cmd
 }
 
-// anyInUse reports whether a listed issuer carries an InUse condition. Only a control plane that checks network rules
-// writes it, so elsewhere the IN USE column is left out rather than shown empty.
-func anyInUse(items []unstructured.Unstructured) bool {
-	for i := range items {
-		if findCondition(&items[i], condInUse) != nil {
-			return true
-		}
-	}
-	return false
-}
-
 // watchLayout lays out --watch lines in fixed columns, since each line is printed as it happens: the time, then name,
-// Ready, domain, in use (when the initial list shows it), source, last fetch, and the key IDs published.
-type watchLayout struct {
-	inUse bool
-}
+// Ready, domain, source, last fetch, and the key IDs published.
+type watchLayout struct{}
 
 func (l watchLayout) render(cells ...string) string {
-	widths := []int{20, 24, 18, 6, 11, 10, 0}
-	if !l.inUse {
-		widths = []int{20, 24, 18, 11, 10, 0}
-		cells = append(cells[:3:3], cells[4:]...)
-	}
+	widths := []int{20, 24, 18, 11, 10, 0}
 	var b strings.Builder
 	for i, c := range cells {
 		if i > 0 {
 			b.WriteByte(' ')
 		}
+		c = printable(c)
 		if widths[i] > 0 {
 			_, _ = fmt.Fprintf(&b, "%-*s", widths[i], c)
 		} else {
@@ -363,7 +381,7 @@ func (l watchLayout) render(cells ...string) string {
 }
 
 func (l watchLayout) header() string {
-	return l.render("NAME", "READY", "DOMAIN", "IN USE", "SOURCE", "LAST FETCH", "KIDS")
+	return l.render("NAME", "READY", "DOMAIN", "SOURCE", "LAST FETCH", "KIDS")
 }
 
 // line is an issuer's state on one --watch line, without the time.
@@ -376,14 +394,14 @@ func (l watchLayout) line(u *unstructured.Unstructured, deleted bool) string {
 	if t := timeField(u, "status", "lastFetchTime"); !t.IsZero() {
 		lastFetch = t.Local().Format("15:04:05")
 	}
-	return l.render(u.GetName(), ready, cell(u, condDomainVerified), cell(u, condInUse), source(u), lastFetch,
+	return l.render(u.GetName(), ready, cell(u, condDomainVerified), source(u), lastFetch,
 		orDash(kids(publishedKeys(str(u, "status", "keySet")))))
 }
 
 // watchIssuers prints the listed issuers, then a line whenever one's state changes, until ctx ends. A watch that ends
 // or expires is replaced by a fresh list, whose changes are printed, and a new watch from it.
 func (a *app) watchIssuers(ctx context.Context, ri dynamic.ResourceInterface, list *unstructured.UnstructuredList) error {
-	layout := watchLayout{inUse: anyInUse(list.Items)}
+	layout := watchLayout{}
 	if _, err := fmt.Fprintf(a.io.Out, "%-8s %s\n", "TIME", layout.header()); err != nil {
 		return err
 	}
@@ -503,7 +521,7 @@ func (a *app) describe(u *unstructured.Unstructured, t *target) error {
 	now := a.now()
 	out := a.io.Out
 	field := func(label, value string) {
-		_, _ = fmt.Fprintf(out, "%-20s %s\n", label+":", value)
+		_, _ = fmt.Fprintf(out, "%-20s %s\n", label+":", printable(value))
 	}
 	field("Name", u.GetName())
 	field("Issuer", orDash(issuerURI(u)))
@@ -579,6 +597,7 @@ func newIssuerDisabledCommand(a *app, disable bool) *cobra.Command {
 	var (
 		noWait  bool
 		timeout time.Duration
+		force   bool
 	)
 	verb, short, patch := "enable", "Enable a disabled issuer", `{"spec":{"disabled":null}}`
 	if disable {
@@ -597,9 +616,56 @@ It waits until the controller reports on the change, unless --no-wait.`,
 			if err != nil {
 				return err
 			}
-			u, err := ri.Patch(cmd.Context(), name, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
-			if err != nil {
-				return getError(err, name, t)
+			var u *unstructured.Unstructured
+			if !disable && !force {
+				// Enable exactly the issuer checked: the patch carries the resourceVersion listed, and a conflict reads
+				// again, so one created under the name since, unchecked, is never enabled.
+				var checked types.UID
+				for attempt := 1; ; attempt++ {
+					list, err := ri.List(cmd.Context(), metav1.ListOptions{})
+					if err != nil {
+						return twinCheckError(err, t)
+					}
+					var seen *unstructured.Unstructured
+					for i := range list.Items {
+						if list.Items[i].GetName() == name {
+							seen = &list.Items[i]
+						}
+					}
+					switch {
+					case seen == nil:
+						return newCLIError(exitNotFound, fmt.Sprintf("no issuer %q in %s", name, t.where())).
+							withFix("list the project's issuers with: datumctl iam issuer list" + t.again())
+					case checked != "" && seen.GetUID() != checked:
+						return newCLIError(exitConflict, fmt.Sprintf("issuer %s was deleted and recreated while it was being "+
+							"enabled; nothing was enabled", name)).
+							withFix("see the new one with: datumctl iam issuer show " + name + t.again() + ", then enable it if it's the one meant.")
+					}
+					checked = seen.GetUID()
+					if uri := issuerURI(seen); uri != "" {
+						if twin := twinIssuer(list.Items, name, uri, true); twin != "" {
+							return twinError(twin, uri, t, "enable")
+						}
+					}
+					body := fmt.Sprintf(`{"metadata":{"resourceVersion":%q},"spec":{"disabled":null}}`, seen.GetResourceVersion())
+					u, err = ri.Patch(cmd.Context(), name, types.MergePatchType, []byte(body), metav1.PatchOptions{})
+					if apierrors.IsConflict(err) && attempt < 3 {
+						continue
+					}
+					if apierrors.IsConflict(err) {
+						return newCLIError(exitConflict, fmt.Sprintf("issuer %s kept changing while it was being enabled; "+
+							"nothing was enabled", name)).withFix("try again: datumctl iam issuer enable " + name + t.again())
+					}
+					if err != nil {
+						return getError(err, name, t)
+					}
+					break
+				}
+			} else {
+				u, err = ri.Patch(cmd.Context(), name, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
+				if err != nil {
+					return getError(err, name, t)
+				}
 			}
 			if !noWait {
 				took := func(u *unstructured.Unstructured) bool { return specDisabled(u) == disable }
@@ -621,9 +687,9 @@ It waits until the controller reports on the change, unless --no-wait.`,
 				case isReady(u):
 					msg = fmt.Sprintf("Issuer %s is enabled and Ready.", name)
 				default:
-					msg = fmt.Sprintf("Issuer %s is enabled, but not Ready (%s).", name, readyCell(u))
+					msg = fmt.Sprintf("Issuer %s is enabled, but not Ready (%s).", name, printable(readyCell(u)))
 					if step := nextStep(u, a.again(t)); step != "" {
-						msg += "\nNext step: " + step
+						msg += "\nNext step: " + printable(step)
 					}
 				}
 				_, err := fmt.Fprintln(a.io.Out, msg)
@@ -633,7 +699,54 @@ It waits until the controller reports on the change, unless --no-wait.`,
 	}
 	cmd.Flags().BoolVar(&noWait, "no-wait", false, "Return once the change is written")
 	cmd.Flags().DurationVar(&timeout, "timeout", defaultWait, "How long to wait for the controller")
+	if !disable {
+		cmd.Long += `
+
+It refuses while another enabled issuer in the project has the same address:
+consumers leave out both of two such issuers, so tokens from either stop
+working. The check reads the project's issuers first, so it can race.`
+		cmd.Flags().BoolVar(&force, "force", false, "Enable whichever issuer has the name, without reading the project's "+
+			"issuers first or checking its address")
+	}
 	return cmd
+}
+
+// twinIssuer names another issuer in items with the address uri, compared exactly, as consumers compare it, and not
+// being deleted: an enabled one when enabled is true, else a disabled one; "" if there is none. Consumers leave out
+// both of two enabled issuers with one address, so tokens from either stop working; a disabled one is no rival.
+func twinIssuer(items []unstructured.Unstructured, name, uri string, enabled bool) string {
+	for i := range items {
+		u := &items[i]
+		if u.GetName() == name || u.GetDeletionTimestamp() != nil || issuerURI(u) != uri {
+			continue
+		}
+		if specDisabled(u) != enabled {
+			return u.GetName()
+		}
+	}
+	return ""
+}
+
+// twinError refuses to verb an issuer whose address the enabled issuer twin already has.
+func twinError(twin, uri string, t *target, verb string) *cliError {
+	return newCLIError(exitConflict, fmt.Sprintf("issuer %s in %s already has the address %s and is enabled; "+
+		"consumers leave out both of two enabled issuers with one address", twin, t.where(), uri)).
+		withFix(fmt.Sprintf("to replace it, disable it first (datumctl iam issuer disable %s%s), %s this one, then delete it; "+
+			"--force %ss it anyway, and then neither works.", twin, t.again(), verb, verb))
+}
+
+// twinCheckError reports that the issuers couldn't be read to look for one with the same address.
+func twinCheckError(err error, t *target) *cliError {
+	if apierrors.IsNotFound(err) {
+		return notServedError(t, err)
+	}
+	ce := classifyError(err)
+	out := newCLIError(ce.code, "cannot read the project's issuers to check that no other enabled issuer has this address: "+ce.msg).
+		withFix(ce.fix).withCause(err)
+	if apierrors.IsForbidden(err) {
+		out.fix = "ask for a role that can list the project's issuers, or pass --force to skip the check."
+	}
+	return out
 }
 
 // ---------------------------------------------------------------------------
@@ -642,9 +755,10 @@ It waits until the controller reports on the change, unless --no-wait.`,
 
 func newIssuerSetKeysCommand(a *app) *cobra.Command {
 	var (
-		keysFile string
-		noWait   bool
-		timeout  time.Duration
+		keysFile       string
+		noWait         bool
+		timeout        time.Duration
+		switchToInline bool
 	)
 	cmd := &cobra.Command{
 		Use:   "set-keys NAME --keys-file FILE",
@@ -653,8 +767,14 @@ func newIssuerSetKeysCommand(a *app) *cobra.Command {
 
 Publish a new key before the issuer signs with it: send a key set holding both
 the old and the new key, and remove the old key once no live token needs it.
-Issuers whose keys come from a URL follow their own rotation; this command
-refuses them.
+
+An issuer whose keys come from a URL follows its own rotation, and this command
+refuses it unless --switch-to-inline. That switches it to the pasted keys in
+place, keeping its UID, required claims and token lifetime, and it then stops
+following its own rotation. Paste every key the issuer signs with now: a token
+signed by a key left out is refused. It is for a control plane that doesn't
+fetch keys from a URL. No issuer command switches it back to its URL; an edit
+of its spec.oidc.jwks through the API does.
 
 It waits until the controller reports on the new keys, and fails unless the
 issuer is Ready, unless --no-wait.`,
@@ -672,17 +792,24 @@ issuer is Ready, unless --no-wait.`,
 			if err != nil {
 				return getError(err, name, t)
 			}
-			if src := source(current); src != sourceInline {
-				return usageErrorf("issuer %s takes its keys from a URL (%s); set-keys replaces pasted keys only", name, src).
-					withFix("keys from a URL follow the issuer's own rotation, so there is nothing to set.")
+			src := source(current)
+			switching := src != sourceInline
+			if switching && !switchToInline {
+				return usageErrorf("issuer %s takes its keys from a URL (%s); set-keys replaces pasted keys", name, src).
+					withFix("where the control plane fetches keys, they follow the issuer's own rotation. To paste its keys " +
+						"instead, keeping the issuer, add --switch-to-inline; it then stops following its own rotation.")
 			}
 			raw, sent, err := readKeySet(keysFile, a.io.In)
 			if err != nil {
 				return err
 			}
-			u, err := patchKeys(cmd.Context(), ri, t, current, raw)
+			u, err := patchKeys(cmd.Context(), ri, t, current, raw, switching)
 			if err != nil {
 				return err
+			}
+			if switching {
+				_, _ = fmt.Fprintf(a.io.ErrOut, "Warning: issuer %s no longer follows its own key rotation: it accepts "+
+					"only the keys pasted, until you replace them with set-keys.\n", name)
 			}
 			if noWait {
 				return a.emit(u, func() error {
@@ -705,7 +832,11 @@ issuer is Ready, unless --no-wait.`,
 			}
 			return a.emit(u, func() error {
 				keys := publishedKeys(str(u, "status", "keySet"))
-				_, err := fmt.Fprintf(a.io.Out, "Issuer %s publishes %d key(s): %s\n", name, len(keys), kids(keys))
+				now := ""
+				if switching {
+					now = " now takes pasted keys, and"
+				}
+				_, err := fmt.Fprintf(a.io.Out, "Issuer %s%s publishes %d key(s): %s\n", name, now, len(keys), kids(keys))
 				return err
 			})
 		},
@@ -713,6 +844,8 @@ issuer is Ready, unless --no-wait.`,
 	cmd.Flags().StringVar(&keysFile, "keys-file", "", `A JSON Web Key Set file holding the issuer's public keys ("-" for standard input) (required)`)
 	cmd.Flags().BoolVar(&noWait, "no-wait", false, "Return once the keys are written")
 	cmd.Flags().DurationVar(&timeout, "timeout", defaultWait, "How long to wait for the controller")
+	cmd.Flags().BoolVar(&switchToInline, "switch-to-inline", false,
+		"Switch an issuer whose keys come from a URL to these pasted keys, keeping it; it stops following its own rotation")
 	_ = cmd.MarkFlagRequired("keys-file")
 	return cmd
 }
@@ -747,7 +880,7 @@ on, it refuses unless --yes.`,
 				return getError(err, name, t)
 			}
 			prompt := fmt.Sprintf("Deleting issuer %s (%s) in %s. Workloads presenting its tokens lose access once "+
-				"consumers read the change.", name, orDash(issuerURI(current)), t.where())
+				"consumers read the change.", name, printable(orDash(issuerURI(current))), t.where())
 			if err := a.confirmTyped(name, prompt, yes); err != nil {
 				return err
 			}
@@ -804,11 +937,11 @@ func unpublishedError(u *unstructured.Unstructured, sent []keyInfo, again string
 	}
 	what := fmt.Sprintf("%d of the %d keys sent", len(sent)-len(published), len(sent))
 	if len(missing) > 0 {
-		what = "key(s) " + strings.Join(missing, ",")
+		what = "key(s) " + printable(strings.Join(missing, ","))
 	}
 	msg := fmt.Sprintf("issuer %s is Ready, but %s weren't published", u.GetName(), what)
 	if c := findCondition(u, condReady); c != nil && c.Message != "" {
-		msg += ": " + c.Message
+		msg += ": " + printable(c.Message)
 	}
 	return newCLIError(exitNotReady, msg).
 		withFix("the keys sent are stored; don't sign with a key that isn't published. See: datumctl iam issuer show " + u.GetName() + again)
@@ -818,7 +951,7 @@ func unpublishedError(u *unstructured.Unstructured, sent []keyInfo, again string
 // version), so keys never land on an issuer recreated under the name, or over a rotation made since the read. A
 // conflict from a status write alone (the same issuer at the same generation) is retried from a fresh read.
 func patchKeys(ctx context.Context, ri dynamic.ResourceInterface, t *target, current *unstructured.Unstructured,
-	raw string) (*unstructured.Unstructured, error) {
+	raw string, switching bool) (*unstructured.Unstructured, error) {
 	name := current.GetName()
 	for attempt := 0; ; attempt++ {
 		// Write only on a precondition, and never to an issuer on its way out.
@@ -829,7 +962,12 @@ func patchKeys(ctx context.Context, ri dynamic.ResourceInterface, t *target, cur
 			return nil, newCLIError(exitError, fmt.Sprintf("the API returned issuer %s without a resource version, so its "+
 				"keys can't be replaced safely; nothing was written", name))
 		}
-		patch := map[string]any{"spec": map[string]any{"oidc": map[string]any{"jwks": map[string]any{"inline": raw}}}}
+		jwks := map[string]any{"inline": raw}
+		if switching {
+			// The API takes inline only with source Inline, and refuses explicitUrl beside it.
+			jwks["source"], jwks["explicitUrl"] = sourceInline, nil
+		}
+		patch := map[string]any{"spec": map[string]any{"oidc": map[string]any{"jwks": jwks}}}
 		patch["metadata"] = map[string]any{"resourceVersion": current.GetResourceVersion()}
 		body, err := json.Marshal(patch)
 		if err != nil {
@@ -979,7 +1117,7 @@ func (a *app) waitObservedAs(k kind, ctx context.Context, ri dynamic.ResourceInt
 func notReadyError(u *unstructured.Unstructured, again string) *cliError {
 	msg := fmt.Sprintf("issuer %s isn't Ready", u.GetName())
 	if c := findCondition(u, condReady); c != nil {
-		msg += fmt.Sprintf(": %s: %s", c.Reason, c.Message)
+		msg += fmt.Sprintf(": %s: %s", printable(c.Reason), printable(c.Message))
 	}
 	return newCLIError(exitNotReady, msg).withFix(nextStep(u, again))
 }

@@ -23,12 +23,14 @@ const (
 	exitTimeout     = 10 // the controller didn't report on a change in time (IAM_TIMEOUT)
 )
 
-// cliError is what commands return: the message, an optional fix, and the exit code.
+// cliError is what commands return: the message, an optional fix, and the exit code. Run prints both through
+// printable, so text from outside can't add a line; only a message built as lines (lined) keeps its newlines.
 type cliError struct {
 	code  int
 	msg   string
 	fix   string
 	cause error
+	lined bool
 }
 
 func (e *cliError) Error() string { return e.msg }
@@ -62,7 +64,10 @@ func unknownSubcommandError(cmd interface {
 	if suggestions := cmd.SuggestionsFor(name); len(suggestions) > 0 {
 		msg += "\n\nDid you mean this?\n\t" + strings.Join(suggestions, "\n\t")
 	}
-	return newCLIError(exitUsage, msg)
+	// The typed name is quoted with %q, so it is escaped already; the suggestions are this plugin's command names.
+	ce := newCLIError(exitUsage, msg)
+	ce.lined = true
+	return ce
 }
 
 // classifyError maps an error from an API call to an exit code and a fix. Callers that know more, such as which
@@ -77,9 +82,9 @@ func classifyError(err error) *cliError {
 	}
 	var status apierrors.APIStatus
 	if errors.As(err, &status) {
-		message := status.Status().Message
+		message := printable(status.Status().Message)
 		if message == "" {
-			message = err.Error()
+			message = printable(err.Error())
 		}
 		switch status.Status().Code {
 		case 401:
@@ -97,11 +102,11 @@ func classifyError(err error) *cliError {
 		}
 	}
 	if isConnectionError(err.Error()) {
-		return newCLIError(exitUnavailable, "cannot reach the API: "+err.Error()).
+		return newCLIError(exitUnavailable, "cannot reach the API: "+printable(err.Error())).
 			withFix("check your connection and that you are logged in (`datumctl login`), or that --kubeconfig names a reachable control plane.").
 			withCause(err)
 	}
-	return newCLIError(exitError, err.Error()).withCause(err)
+	return newCLIError(exitError, printable(err.Error())).withCause(err)
 }
 
 func isConnectionError(msg string) bool {
