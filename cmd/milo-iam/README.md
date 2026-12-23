@@ -131,6 +131,10 @@ The default output is a table. `-o json` and `-o yaml` print the API objects, th
 prints YAML, or JSON with `-o json`. Data
 goes to standard output, and errors and prompts to standard error.
 
+Tables, `show`, `--watch` lines and errors print text from the API, such as a key ID from the issuer's own server or
+a condition's message, with control and invisible formatting characters escaped as in Go (a newline as `\n`), so
+none can split a row or add a line. `-o json` and `-o yaml` print it unchanged.
+
 | Code | Name | Meaning |
 |---|---|---|
 | 0 | OK | success |

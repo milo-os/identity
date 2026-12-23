@@ -353,6 +353,7 @@ func (l watchLayout) render(cells ...string) string {
 		if i > 0 {
 			b.WriteByte(' ')
 		}
+		c = printable(c)
 		if widths[i] > 0 {
 			_, _ = fmt.Fprintf(&b, "%-*s", widths[i], c)
 		} else {
@@ -503,7 +504,7 @@ func (a *app) describe(u *unstructured.Unstructured, t *target) error {
 	now := a.now()
 	out := a.io.Out
 	field := func(label, value string) {
-		_, _ = fmt.Fprintf(out, "%-20s %s\n", label+":", value)
+		_, _ = fmt.Fprintf(out, "%-20s %s\n", label+":", printable(value))
 	}
 	field("Name", u.GetName())
 	field("Issuer", orDash(issuerURI(u)))
@@ -621,9 +622,9 @@ It waits until the controller reports on the change, unless --no-wait.`,
 				case isReady(u):
 					msg = fmt.Sprintf("Issuer %s is enabled and Ready.", name)
 				default:
-					msg = fmt.Sprintf("Issuer %s is enabled, but not Ready (%s).", name, readyCell(u))
+					msg = fmt.Sprintf("Issuer %s is enabled, but not Ready (%s).", name, printable(readyCell(u)))
 					if step := nextStep(u, a.again(t)); step != "" {
-						msg += "\nNext step: " + step
+						msg += "\nNext step: " + printable(step)
 					}
 				}
 				_, err := fmt.Fprintln(a.io.Out, msg)
@@ -804,11 +805,11 @@ func unpublishedError(u *unstructured.Unstructured, sent []keyInfo, again string
 	}
 	what := fmt.Sprintf("%d of the %d keys sent", len(sent)-len(published), len(sent))
 	if len(missing) > 0 {
-		what = "key(s) " + strings.Join(missing, ",")
+		what = "key(s) " + printable(strings.Join(missing, ","))
 	}
 	msg := fmt.Sprintf("issuer %s is Ready, but %s weren't published", u.GetName(), what)
 	if c := findCondition(u, condReady); c != nil && c.Message != "" {
-		msg += ": " + c.Message
+		msg += ": " + printable(c.Message)
 	}
 	return newCLIError(exitNotReady, msg).
 		withFix("the keys sent are stored; don't sign with a key that isn't published. See: datumctl iam issuer show " + u.GetName() + again)
@@ -979,7 +980,7 @@ func (a *app) waitObservedAs(k kind, ctx context.Context, ri dynamic.ResourceInt
 func notReadyError(u *unstructured.Unstructured, again string) *cliError {
 	msg := fmt.Sprintf("issuer %s isn't Ready", u.GetName())
 	if c := findCondition(u, condReady); c != nil {
-		msg += fmt.Sprintf(": %s: %s", c.Reason, c.Message)
+		msg += fmt.Sprintf(": %s: %s", printable(c.Reason), printable(c.Message))
 	}
 	return newCLIError(exitNotReady, msg).withFix(nextStep(u, again))
 }
