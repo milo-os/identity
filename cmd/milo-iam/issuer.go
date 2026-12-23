@@ -89,9 +89,8 @@ Where its signing keys come from, one of:
                      standard input. For an issuer Datum can't reach. Update them
                      as the issuer rotates its keys (issuer set-keys).
 
-Keys from a URL are fetched once the issuer's host is a verified Domain of the
-project, or, where the control plane supports network rules, once an enabled
-network rule names the issuer.
+Keys from a URL are fetched where the control plane's key fetching is on. Where
+it is off, the issuer reports KeySourceNotSupported, and its keys must be pasted.
 
 The command returns once the issuer is registered. --wait waits until the
 controller reports on it, and fails unless the issuer is Ready.
@@ -106,8 +105,9 @@ issuers first, so two commands at once can both pass it.`,
   datumctl iam issuer create build-cluster \
     --issuer-uri https://oidc.build.example.com --keys-file cluster-keys.json --wait
 
-  # An issuer whose keys Datum fetches through its discovery document
-  datumctl iam issuer create corp-idp --issuer-uri https://login.example.com/oauth2/default
+  # A managed cluster's issuer, its keys fetched through its discovery document
+  datumctl iam issuer create prod-cluster \
+    --issuer-uri https://oidc.eks.us-west-2.amazonaws.com/id/EXAMPLED539D4633E53DE1B71EXAMPLE
 
   # Accept only tokens that carry a claim value
   datumctl iam issuer create ci --issuer-uri https://ci.example.com \
@@ -288,9 +288,9 @@ func newIssuerListCommand(a *app) *cobra.Command {
 
 READY is True, Pending while the controller hasn't reported on the latest change,
 or the reason the issuer isn't Ready. DOMAIN is True when the issuer's host is a
-verified Domain of the project, or the reason it isn't. IN USE, shown only when
-the control plane reports it, says whether an enabled network rule names the
-issuer. KEYS counts the keys the issuer publishes.
+verified Domain of the project, or the reason it isn't; an issuer works without
+one, and only features that require a verified domain read it. KEYS counts the
+keys the issuer publishes.
 
 --watch then prints one line each time an issuer's state changes, until
 interrupted.`,
@@ -330,18 +330,10 @@ interrupted.`,
 				return err
 			}
 			now := a.now()
-			inUse := anyInUse(list.Items)
-			headers := []string{"NAME", "ISSUER", "READY", "DOMAIN"}
-			if inUse {
-				headers = append(headers, "IN USE")
-			}
-			tw := newTable(a.io.Out, append(headers, "SOURCE", "KEYS", "LAST FETCH", "AGE")...)
+			tw := newTable(a.io.Out, "NAME", "ISSUER", "READY", "DOMAIN", "SOURCE", "KEYS", "LAST FETCH", "AGE")
 			for i := range list.Items {
 				u := &list.Items[i]
 				cells := []string{u.GetName(), orDash(issuerURI(u)), readyCell(u), cell(u, condDomainVerified)}
-				if inUse {
-					cells = append(cells, cell(u, condInUse))
-				}
 				tw.row(append(cells, source(u), strconv.Itoa(len(publishedKeys(str(u, "status", "keySet")))),
 					age(timeField(u, "status", "lastFetchTime"), now), age(u.GetCreationTimestamp().Time, now))...)
 			}
@@ -352,29 +344,12 @@ interrupted.`,
 	return cmd
 }
 
-// anyInUse reports whether a listed issuer carries an InUse condition. Only a control plane that checks network rules
-// writes it, so elsewhere the IN USE column is left out rather than shown empty.
-func anyInUse(items []unstructured.Unstructured) bool {
-	for i := range items {
-		if findCondition(&items[i], condInUse) != nil {
-			return true
-		}
-	}
-	return false
-}
-
 // watchLayout lays out --watch lines in fixed columns, since each line is printed as it happens: the time, then name,
-// Ready, domain, in use (when the initial list shows it), source, last fetch, and the key IDs published.
-type watchLayout struct {
-	inUse bool
-}
+// Ready, domain, source, last fetch, and the key IDs published.
+type watchLayout struct{}
 
 func (l watchLayout) render(cells ...string) string {
-	widths := []int{20, 24, 18, 6, 11, 10, 0}
-	if !l.inUse {
-		widths = []int{20, 24, 18, 11, 10, 0}
-		cells = append(cells[:3:3], cells[4:]...)
-	}
+	widths := []int{20, 24, 18, 11, 10, 0}
 	var b strings.Builder
 	for i, c := range cells {
 		if i > 0 {
@@ -391,7 +366,7 @@ func (l watchLayout) render(cells ...string) string {
 }
 
 func (l watchLayout) header() string {
-	return l.render("NAME", "READY", "DOMAIN", "IN USE", "SOURCE", "LAST FETCH", "KIDS")
+	return l.render("NAME", "READY", "DOMAIN", "SOURCE", "LAST FETCH", "KIDS")
 }
 
 // line is an issuer's state on one --watch line, without the time.
@@ -404,14 +379,14 @@ func (l watchLayout) line(u *unstructured.Unstructured, deleted bool) string {
 	if t := timeField(u, "status", "lastFetchTime"); !t.IsZero() {
 		lastFetch = t.Local().Format("15:04:05")
 	}
-	return l.render(u.GetName(), ready, cell(u, condDomainVerified), cell(u, condInUse), source(u), lastFetch,
+	return l.render(u.GetName(), ready, cell(u, condDomainVerified), source(u), lastFetch,
 		orDash(kids(publishedKeys(str(u, "status", "keySet")))))
 }
 
 // watchIssuers prints the listed issuers, then a line whenever one's state changes, until ctx ends. A watch that ends
 // or expires is replaced by a fresh list, whose changes are printed, and a new watch from it.
 func (a *app) watchIssuers(ctx context.Context, ri dynamic.ResourceInterface, list *unstructured.UnstructuredList) error {
-	layout := watchLayout{inUse: anyInUse(list.Items)}
+	layout := watchLayout{}
 	if _, err := fmt.Fprintf(a.io.Out, "%-8s %s\n", "TIME", layout.header()); err != nil {
 		return err
 	}
@@ -715,7 +690,8 @@ It waits until the controller reports on the change, unless --no-wait.`,
 It refuses while another enabled issuer in the project has the same address:
 consumers leave out both of two such issuers, so tokens from either stop
 working. The check reads the project's issuers first, so it can race.`
-		cmd.Flags().BoolVar(&force, "force", false, "Enable it even when another enabled issuer has the same address; both then stop working")
+		cmd.Flags().BoolVar(&force, "force", false, "Enable whichever issuer has the name, without reading the project's "+
+			"issuers first or checking its address")
 	}
 	return cmd
 }
@@ -796,7 +772,8 @@ issuer is Ready, unless --no-wait.`,
 			}
 			if src := source(current); src != sourceInline {
 				return usageErrorf("issuer %s takes its keys from a URL (%s); set-keys replaces pasted keys only", name, src).
-					withFix("keys from a URL follow the issuer's own rotation, so there is nothing to set.")
+					withFix("where the control plane fetches keys, they follow the issuer's own rotation. Where it doesn't " +
+						"(KeySourceNotSupported), see the issuer's next step: datumctl iam issuer show " + name + t.again())
 			}
 			raw, sent, err := readKeySet(keysFile, a.io.In)
 			if err != nil {

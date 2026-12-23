@@ -2,7 +2,8 @@ package main
 
 import (
 	"fmt"
-	"net/url"
+	"sort"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -15,7 +16,6 @@ const (
 	condReady          = "Ready"
 	condDomainVerified = "DomainVerified"
 	condDisabled       = "Disabled"
-	condInUse          = "InUse"
 
 	sourceDiscovery   = "Discovery"
 	sourceExplicitURL = "ExplicitURL"
@@ -69,7 +69,7 @@ func findCondition(u *unstructured.Unstructured, conditionType string) *conditio
 
 func conditions(u *unstructured.Unstructured) []condition {
 	var out []condition
-	for _, t := range []string{condReady, condDomainVerified, condInUse, condDisabled} {
+	for _, t := range []string{condReady, condDomainVerified, condDisabled} {
 		if c := findCondition(u, t); c != nil {
 			out = append(out, *c)
 		}
@@ -86,14 +86,6 @@ func source(u *unstructured.Unstructured) string {
 }
 
 func issuerURI(u *unstructured.Unstructured) string { return str(u, "spec", "oidc", "issuerUri") }
-
-func issuerHost(u *unstructured.Unstructured) string {
-	parsed, err := url.Parse(issuerURI(u))
-	if err != nil || parsed.Host == "" {
-		return issuerURI(u)
-	}
-	return parsed.Hostname()
-}
 
 func specDisabled(u *unstructured.Unstructured) bool {
 	v, _, _ := unstructured.NestedBool(u.Object, "spec", "disabled")
@@ -114,8 +106,6 @@ func cell(u *unstructured.Unstructured, conditionType string) string {
 		return "-"
 	case c.Status == "True":
 		return "True"
-	case conditionType == condInUse:
-		return c.Status
 	case c.Reason != "":
 		return c.Reason
 	default:
@@ -133,6 +123,25 @@ func readyCell(u *unstructured.Unstructured) string {
 		return "Pending"
 	}
 	return cell(u, condReady)
+}
+
+// sameLimits is the create flags that keep the issuer's required claims and token lifetime, so a re-created issuer
+// accepts no more tokens than this one does.
+func sameLimits(u *unstructured.Unstructured) string {
+	var b strings.Builder
+	claims, _, _ := unstructured.NestedMap(u.Object, "spec", "requiredClaims")
+	keys := make([]string, 0, len(claims))
+	for k := range claims {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		b.WriteString(" --required-claim " + shellQuote(fmt.Sprintf("%s=%v", k, claims[k])))
+	}
+	if d := str(u, "spec", "maxTokenLifetime"); d != "" {
+		b.WriteString(" --max-token-lifetime " + shellQuote(d))
+	}
+	return b.String()
 }
 
 // nextStep says what to do about the issuer's state, or "" when nothing needs doing. Each step is safe to follow as
@@ -164,33 +173,21 @@ func nextStep(u *unstructured.Unstructured, again string) string {
 	case "KeysDropped":
 		return "Some keys were dropped (see the Ready message), so tokens they signed are refused."
 	}
-	if d := findCondition(u, condDomainVerified); d != nil && d.Status == "False" {
-		host := issuerHost(u)
-		if inUse := findCondition(u, condInUse); inUse != nil && inUse.Status == "True" {
-			// A rule's issuer, such as a managed cluster's, may have a host no customer can verify: point at the rule,
-			// not at a Domain. InUse is what the controller last saw, and says nothing about whether the rule is accepted.
-			return fmt.Sprintf("The controller last saw an enabled network rule for this issuer; check that the rule "+
-				"is accepted. Network joins through rules don't need a verified Domain, but features that do refuse "+
-				"its tokens, since its host %s isn't one.", host)
-		}
-		return fmt.Sprintf("Its host %s isn't a verified Domain of this project. Features that require a verified "+
-			"domain refuse its tokens; create and verify a Domain for %s if you need them.", host, host)
-	}
+	// A host that isn't a verified Domain of the project needs no step: the issuer works without one, and a provider's
+	// host, such as a managed cluster's, can't be verified by its customers. DomainVerified still shows it.
 	return ""
 }
 
 func notReadyStep(u *unstructured.Unstructured, reason, again string) string {
-	name, host := u.GetName(), issuerHost(u)
+	name := u.GetName()
 	switch reason {
-	case "NotInUse":
-		return "Key fetching is idle. An enabled network rule for this issuer or a verified Domain for its host " +
-			"starts fetching."
-	case "NoVerifiedDomain":
-		return fmt.Sprintf("Keys are fetched only once %s is a verified Domain of this project. Create a Domain "+
-			"for %s and verify it.", host, host)
 	case "KeySourceNotSupported":
-		return "This control plane doesn't fetch keys from a URL yet. Register the issuer with its public keys " +
-			"pasted instead (issuer create --keys-file)."
+		// An issuer that worked reaches this reason too, once fetching is turned off and its last keys run out, so the
+		// step names what re-creating it costs: whatever names it by UID must be made again.
+		return fmt.Sprintf("This control plane doesn't fetch keys from a URL: its key fetching is off. Until it is on, "+
+			"the issuer needs its public keys pasted. Re-creating it that way gives it a new UID, so whatever names this "+
+			"issuer by UID must then be made again: datumctl iam issuer delete %s%s, then issuer create %s --issuer-uri "+
+			"%s --keys-file FILE%s%s", name, again, name, shellQuote(issuerURI(u)), sameLimits(u), again)
 	case "NoUsableKeys":
 		if source(u) == sourceInline {
 			return fmt.Sprintf("None of the pasted keys can be used (see the Ready message). Fix the key set, then: "+

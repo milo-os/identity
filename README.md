@@ -3,7 +3,7 @@
 Identity tooling for [Milo](https://github.com/milo-os/milo) and Datum Cloud. Today it holds the `iam` plugin for
 `datumctl`, which manages a project's workload identity issuers: the token issuers its workloads already have, such as a
 Kubernetes cluster, a CI platform or an identity provider. Registering an issuer lets Datum verify the tokens it
-signs. What those tokens may do is granted separately, for example by a network rule.
+signs. What those tokens may do is granted separately, by the services that accept them.
 
 ## The `datumctl iam` plugin
 

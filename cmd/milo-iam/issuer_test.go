@@ -201,8 +201,7 @@ func TestListTable(t *testing.T) {
 	ready := withStatus(newIssuer("build", "https://oidc.build.example.com", sourceInline), testKeySet(t, "k1"),
 		"Ready=True/KeySetVerified", "DomainVerified=False/NoVerifiedDomain")
 	idle := withStatus(newIssuer("okta", "https://login.example.com", sourceDiscovery), "",
-		"Ready=False/NotInUse", "DomainVerified=False/NoVerifiedDomain", "InUse=False/NoEnabledRule")
-	// An issuer as upstream's first release reports it: no InUse.
+		"Ready=False/KeySourceNotSupported", "DomainVerified=False/NoVerifiedDomain")
 	pending := newIssuer("new", "https://new.example.com", sourceExplicitURL)
 	ta := newTestApp(newFakeServer(t, ready, idle, pending), "")
 	if err := ta.run("issuer", "list"); err != nil {
@@ -213,10 +212,10 @@ func TestListTable(t *testing.T) {
 		t.Fatalf("want a header and 3 rows:\n%s", ta.out.String())
 	}
 	for i, want := range [][]string{
-		{"NAME", "ISSUER", "READY", "DOMAIN", "IN USE", "SOURCE", "KEYS", "LAST FETCH", "AGE"},
-		{"build", "https://oidc.build.example.com", "True", "NoVerifiedDomain", "-", "Inline", "1", "-", "2h"},
-		{"new", "https://new.example.com", "Pending", "-", "-", "ExplicitURL", "0", "-", "2h"},
-		{"okta", "https://login.example.com", "NotInUse", "NoVerifiedDomain", "False", "Discovery", "0"},
+		{"NAME", "ISSUER", "READY", "DOMAIN", "SOURCE", "KEYS", "LAST FETCH", "AGE"},
+		{"build", "https://oidc.build.example.com", "True", "NoVerifiedDomain", "Inline", "1", "-", "2h"},
+		{"new", "https://new.example.com", "Pending", "-", "ExplicitURL", "0", "-", "2h"},
+		{"okta", "https://login.example.com", "KeySourceNotSupported", "NoVerifiedDomain", "Discovery", "0"},
 	} {
 		for _, cell := range want {
 			if !strings.Contains(lines[i], cell) {
@@ -226,11 +225,11 @@ func TestListTable(t *testing.T) {
 	}
 }
 
-// A server that doesn't report InUse, such as one without network rules, gets no IN USE column, in the table or the
-// watch.
-func TestListLeavesOutInUseWhereNoIssuerHasIt(t *testing.T) {
-	plain := withStatus(newIssuer("build", "https://oidc.build.example.com", sourceInline), "", "Ready=True/KeySetVerified")
-	ta := newTestApp(newFakeServer(t, plain), "")
+// An InUse condition, which older controllers wrote, is never shown: nothing an issuer does depends on it.
+func TestListShowsNoInUse(t *testing.T) {
+	old := withStatus(newIssuer("build", "https://oidc.build.example.com", sourceInline), "",
+		"Ready=True/KeySetVerified", "InUse=True/NetworkRuleEnabled")
+	ta := newTestApp(newFakeServer(t, old), "")
 	if err := ta.run("issuer", "list"); err != nil {
 		t.Fatal(err)
 	}
@@ -238,12 +237,13 @@ func TestListLeavesOutInUseWhereNoIssuerHasIt(t *testing.T) {
 	if strings.Contains(header, "IN USE") || !strings.Contains(header, "SOURCE") {
 		t.Errorf("header %q", header)
 	}
-	layout := watchLayout{inUse: false}
-	if h := layout.header(); strings.Contains(h, "IN USE") || !strings.Contains(layout.line(plain, false), "Inline") {
-		t.Errorf("watch header %q, line %q", h, layout.line(plain, false))
+	if h, line := (watchLayout{}).header(), (watchLayout{}).line(old, false); strings.Contains(h, "IN USE") ||
+		!strings.Contains(line, "Inline") {
+		t.Errorf("watch header %q, line %q", h, line)
 	}
-	if h := (watchLayout{inUse: true}).header(); !strings.Contains(h, "IN USE") {
-		t.Errorf("watch header with InUse %q", h)
+	ta = newTestApp(newFakeServer(t, old), "")
+	if err := ta.run("issuer", "show", "build"); err != nil || strings.Contains(ta.out.String(), "InUse") {
+		t.Errorf("show: %v\n%s", err, ta.out.String())
 	}
 }
 
@@ -316,13 +316,12 @@ func TestShowExplainsEachState(t *testing.T) {
 		issuer *unstructured.Unstructured
 		want   []string
 	}{
-		{"keys fetched on demand, idle", withStatus(newIssuer("ci", "https://ci.example.com", sourceDiscovery), "",
-			"Ready=False/NotInUse", "InUse=False/NoEnabledRule"),
-			[]string{"State:", "NotInUse", "Key fetching is idle. An enabled network rule for this issuer or a verified Domain for its host starts fetching."}},
+		{"an older controller's idle fetching", withStatus(newIssuer("ci", "https://ci.example.com", sourceDiscovery), "",
+			"Ready=False/NotInUse"), []string{"State:", "NotInUse", "See the Ready condition's message."}},
 		{"a control plane that doesn't fetch keys", withStatus(newIssuer("ci", "https://ci.example.com", sourceDiscovery), "",
-			"Ready=False/KeySourceNotSupported"), []string{"--keys-file"}},
-		{"a verified domain needed", withStatus(newIssuer("ci", "https://ci.example.com", sourceDiscovery), "",
-			"Ready=False/NoVerifiedDomain"), []string{"Create a Domain for ci.example.com"}},
+			"Ready=False/KeySourceNotSupported"), []string{"key fetching is off", "gives it a new UID", "must then be made again",
+			"datumctl iam issuer delete ci --project acme-prod",
+			"issuer create ci --issuer-uri https://ci.example.com --keys-file FILE --project acme-prod"}},
 		{"status behind the spec", behindSpec, []string{"status describes 1", "hasn't reported on the latest change"}},
 		{"an unknown reason", withStatus(newIssuer("ci", "https://ci.example.com", sourceDiscovery), "",
 			"Ready=False/SomethingNew"), []string{"See the Ready condition's message."}},
@@ -344,9 +343,8 @@ func TestShowExplainsEachState(t *testing.T) {
 	}
 }
 
-// The next step for a Ready issuer: a failed refresh whose keys are kept comes first, and an issuer whose host isn't
-// verified gets domain advice only when no enabled network rule names it. A control plane that reports none of the
-// fetch fields or InUse reads as before.
+// The next step for a Ready issuer: a failed refresh whose keys are kept, and nothing for a host that isn't a verified
+// Domain, which the issuer doesn't need and a provider's host can't have.
 func TestShowNextStepForReadyIssuers(t *testing.T) {
 	unverified := func(src string, conds ...string) *unstructured.Unstructured {
 		return withStatus(newIssuer("ci", "https://ci.example.com", src), testKeySet(t, "k1"),
@@ -357,20 +355,17 @@ func TestShowNextStepForReadyIssuers(t *testing.T) {
 		issuer        *unstructured.Unstructured
 		want, notWant []string
 	}{
-		{"named by an enabled rule", unverified(sourceDiscovery, "Ready=True/KeySetVerified", "InUse=True/NetworkRuleEnabled"),
-			[]string{"The controller last saw an enabled network rule for this issuer", "check that the rule is accepted"},
-			[]string{"create and verify a Domain"}},
-		{"named by no enabled rule", unverified(sourceDiscovery, "Ready=True/KeySetVerified", "InUse=False/NoEnabledRule"),
-			[]string{"create and verify a Domain for ci.example.com"}, []string{"last saw an enabled network rule"}},
-		{"a control plane without InUse", unverified(sourceInline, "Ready=True/KeySetVerified"),
-			[]string{"create and verify a Domain for ci.example.com"}, []string{"last saw an enabled network rule"}},
-		{"discovery failed, keys kept", unverified(sourceDiscovery, "Ready=True/DiscoveryFailed", "InUse=True/NetworkRuleEnabled"),
+		{"a provider's host, fetched", unverified(sourceDiscovery, "Ready=True/KeySetVerified"),
+			[]string{"NoVerifiedDomain"}, []string{"Next step", "Domain for", "network"}},
+		{"pasted keys, unverified host", unverified(sourceInline, "Ready=True/KeySetVerified"),
+			[]string{"NoVerifiedDomain"}, []string{"Next step", "Domain for"}},
+		{"discovery failed, keys kept", unverified(sourceDiscovery, "Ready=True/DiscoveryFailed"),
 			[]string{"The last refresh of its keys failed", "until the time the Ready message gives"},
-			[]string{"create and verify a Domain", "last saw an enabled network rule", "24 hours"}},
+			[]string{"Domain for", "24 hours"}},
 		{"another issuer named, keys kept", unverified(sourceDiscovery, "Ready=True/DiscoveryIssuerMismatch"),
-			[]string{"The last refresh of its keys failed"}, []string{"create and verify a Domain"}},
+			[]string{"The last refresh of its keys failed"}, []string{"Domain for"}},
 		{"the key fetch failed, keys kept", unverified(sourceDiscovery, "Ready=True/KeySetFetchFailed"),
-			[]string{"The last refresh of its keys failed"}, []string{"create and verify a Domain", "24 hours"}},
+			[]string{"The last refresh of its keys failed"}, []string{"Domain for", "24 hours"}},
 		{"keys expired", withStatus(newIssuer("ci", "https://ci.example.com", sourceDiscovery), "", "Ready=False/KeySetStale"),
 			[]string{"longer than the controller keeps a key set"}, []string{"24 hours"}},
 		{"an older control plane", withStatus(newIssuer("ci", "https://ci.example.com", sourceDiscovery), "",
@@ -486,12 +481,12 @@ func TestEnableReportsWhyItIsNotReady(t *testing.T) {
 	disabled := newIssuer("ci", "https://ci.example.com", sourceDiscovery)
 	_ = unstructured.SetNestedField(disabled.Object, true, "spec", "disabled")
 	fs := newFakeServer(t, disabled)
-	fs.controller = reportNotReady("NotInUse", "key fetching is idle")
+	fs.controller = reportNotReady("KeySourceNotSupported", "key fetching is turned off on this controller; use an inline key set")
 	ta := newTestApp(fs, "")
 	if err := ta.run("issuer", "enable", "ci"); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(ta.out.String(), "enabled, but not Ready (NotInUse)") || !strings.Contains(ta.out.String(), "Key fetching is idle.") {
+	if !strings.Contains(ta.out.String(), "enabled, but not Ready (KeySourceNotSupported)") || !strings.Contains(ta.out.String(), "--keys-file FILE") {
 		t.Errorf("output %q", ta.out.String())
 	}
 }
@@ -923,3 +918,19 @@ func equalJSON(a, b any) bool {
 }
 
 var _ runtime.Object = (*unstructured.Unstructured)(nil)
+
+// The re-create command keeps the issuer's required claims and token lifetime, so following it as written accepts no
+// more tokens than the issuer did.
+func TestRecreateStepKeepsTheLimits(t *testing.T) {
+	u := withStatus(newIssuer("ci", "https://ci.example.com", sourceDiscovery), "", "Ready=False/KeySourceNotSupported")
+	_ = unstructured.SetNestedField(u.Object, map[string]any{"repository_owner_id": "1234", "aud_tenant": "a b"}, "spec", "requiredClaims")
+	_ = unstructured.SetNestedField(u.Object, "1h0m0s", "spec", "maxTokenLifetime")
+	ta := newTestApp(newFakeServer(t, u), "")
+	if err := ta.run("issuer", "show", "ci"); err != nil {
+		t.Fatal(err)
+	}
+	want := "--keys-file FILE --required-claim 'aud_tenant=a b' --required-claim repository_owner_id=1234 --max-token-lifetime 1h0m0s --project acme-prod"
+	if !strings.Contains(ta.out.String(), want) {
+		t.Errorf("output lacks %q:\n%s", want, ta.out.String())
+	}
+}

@@ -2,8 +2,8 @@
 
 The IAM plugin for `datumctl`. It registers and manages a project's workload identity issuers: the token issuers
 your workloads already have, such as a Kubernetes cluster, a CI platform or your identity provider. Registering an
-issuer lets Datum verify the tokens it signs. What those tokens may do is granted separately, for example by a network
-rule.
+issuer lets Datum verify the tokens it signs. What those tokens may do is granted separately, by the services that
+accept them.
 
 It presents the `iam.miloapis.com/v1alpha1` API with the API's own nouns, so `datumctl iam issuer` acts on
 `WorkloadIdentityIssuer` objects.
@@ -43,9 +43,9 @@ An issuer's URL must equal its tokens' `iss` claim exactly. Its signing keys com
 | `--jwks-url URL` | a key set URL, for an issuer without a discovery document |
 | `--keys-file FILE` | public keys pasted in, as a JSON Web Key Set (`-` reads standard input) |
 
-Keys from a URL are fetched once the issuer's host is a verified Domain of the project, or, where the control plane
-supports network rules, once an enabled network rule names the issuer. Pasted keys must be updated when the issuer
-rotates them, with `issuer set-keys`.
+Keys from a URL are fetched where the control plane's key fetching is on. Where it is off, the issuer reports
+`KeySourceNotSupported`, and its keys must be pasted. Pasted keys must be updated when the issuer rotates them, with
+`issuer set-keys`.
 
 ```bash
 # A Kubernetes cluster's issuer, with its public keys pasted in
@@ -54,8 +54,8 @@ datumctl iam issuer create build-cluster \
   --issuer-uri https://oidc.build.example.com --keys-file cluster-keys.json --wait
 ```
 
-`issuer create` returns once the issuer is registered, since an issuer may need a network rule before its keys are
-fetched. `--wait` waits until the controller reports on it, and fails unless it is Ready.
+`issuer create` returns once the issuer is registered. `--wait` waits until the controller reports on it, and fails
+unless it is Ready.
 
 ### Reading status
 
@@ -63,7 +63,7 @@ fetched. `--wait` waits until the controller reports on it, and fails unless it 
 material), its conditions, and what to do next, for example:
 
 ```text
-Next step:           Key fetching is idle. An enabled network rule for this issuer or a verified Domain for its host starts fetching.
+Next step:           The last refresh of its keys failed (see the Ready message). The keys from the last successful fetch stay in use until the time the Ready message gives; fix what it names before then.
 ```
 
 `issuer list --watch` prints one line each time an issuer's state changes, until interrupted.

@@ -22,7 +22,7 @@ func buildRoot(a *app) *cobra.Command {
 A workload identity issuer is a token issuer your workloads already have, such as
 a Kubernetes cluster, a CI platform or your identity provider, registered in a
 project so that Datum can verify the tokens it signs. What those tokens may do is
-granted separately, for example by a network rule.
+granted separately, by the services that accept them.
 
   issuer   register an issuer, read its status, rotate pasted keys, disable it
 
