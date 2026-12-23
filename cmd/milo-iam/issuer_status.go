@@ -186,7 +186,7 @@ func notReadyStep(u *unstructured.Unstructured, reason, again string) string {
 		// step names what re-creating it costs: whatever names it by UID must be made again.
 		return fmt.Sprintf("This control plane doesn't fetch keys from a URL: its key fetching is off. Until it is on, "+
 			"the issuer needs its public keys pasted. Re-creating it that way gives it a new UID, so whatever names this "+
-			"issuer by UID must then be made again: datumctl iam issuer delete %s%s, then issuer create %s --issuer-uri "+
+			"issuer by UID must then be made again: datumctl iam issuer delete %s%s, then issuer create %s --issuer-url "+
 			"%s --keys-file FILE%s%s", name, again, name, shellQuote(issuerURI(u)), sameLimits(u), again)
 	case "NoUsableKeys":
 		if source(u) == sourceInline {

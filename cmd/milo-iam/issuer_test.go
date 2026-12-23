@@ -51,7 +51,7 @@ func TestCreateSendsEachKeySource(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fs := newFakeServer(t)
 			ta := newTestApp(fs, "")
-			args := append([]string{"issuer", "create", "ci", "--issuer-uri", "https://ci.example.com"}, tc.args...)
+			args := append([]string{"issuer", "create", "ci", "--issuer-url", "https://ci.example.com"}, tc.args...)
 			if err := ta.run(args...); err != nil {
 				t.Fatal(err)
 			}
@@ -72,7 +72,7 @@ func TestCreateSendsEachKeySource(t *testing.T) {
 func TestCreateClaimsAndLifetime(t *testing.T) {
 	fs := newFakeServer(t)
 	ta := newTestApp(fs, "")
-	err := ta.run("issuer", "create", "ci", "--issuer-uri", "https://ci.example.com",
+	err := ta.run("issuer", "create", "ci", "--issuer-url", "https://ci.example.com",
 		"--required-claim", "repository_owner_id=1234", "--required-claim", "environment=prod=blue", "--max-token-lifetime", "1h")
 	if err != nil {
 		t.Fatal(err)
@@ -104,7 +104,7 @@ func TestCreateRefusesBadInputBeforeSending(t *testing.T) {
 			if extra == nil {
 				issuerName = "CI_Issuer"
 			}
-			err := ta.run(append([]string{"issuer", "create", issuerName, "--issuer-uri", "https://ci.example.com"}, extra...)...)
+			err := ta.run(append([]string{"issuer", "create", issuerName, "--issuer-url", "https://ci.example.com"}, extra...)...)
 			if exitCode(err) != exitUsage {
 				t.Fatalf("got %v, want a usage error", err)
 			}
@@ -120,17 +120,56 @@ func TestCreateRefusesBadInputBeforeSending(t *testing.T) {
 	}
 }
 
-func TestCreateRequiresTheIssuerURI(t *testing.T) {
+func TestCreateRequiresTheIssuerURL(t *testing.T) {
 	ta := newTestApp(newFakeServer(t), "")
-	if err := ta.run("issuer", "create", "ci"); exitCode(err) != exitUsage {
-		t.Errorf("got %v, want a usage error", err)
+	if err := ta.run("issuer", "create", "ci"); exitCode(err) != exitUsage || !strings.Contains(err.Error(), "--issuer-url") {
+		t.Errorf("got %v, want a usage error naming --issuer-url", err)
+	}
+}
+
+func TestCreateAcceptsTheIssuerURIAlias(t *testing.T) {
+	for name, args := range map[string][]string{
+		"the alias alone":      {"--issuer-uri", "https://ci.example.com"},
+		"both, the same value": {"--issuer-url", "https://ci.example.com", "--issuer-uri", "https://ci.example.com"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fs := newFakeServer(t)
+			if err := newTestApp(fs, "").run(append([]string{"issuer", "create", "ci"}, args...)...); err != nil {
+				t.Fatal(err)
+			}
+			if uri := issuerURI(fs.get("ci")); uri != "https://ci.example.com" {
+				t.Errorf("issuerUri %q", uri)
+			}
+		})
+	}
+}
+
+func TestCreateRefusesTwoDifferentIssuerURLs(t *testing.T) {
+	fs := newFakeServer(t)
+	err := newTestApp(fs, "").run("issuer", "create", "ci", "--issuer-url", "https://ci.example.com",
+		"--issuer-uri", "https://other.example.com")
+	if exitCode(err) != exitUsage || !strings.Contains(err.Error(), "different addresses") {
+		t.Errorf("got %v", err)
+	}
+	if len(fs.client.Actions()) != 0 {
+		t.Errorf("sent %d requests", len(fs.client.Actions()))
+	}
+}
+
+func TestCreateHelpShowsOnlyTheIssuerURL(t *testing.T) {
+	ta := newTestApp(newFakeServer(t), "")
+	if err := ta.run("issuer", "create", "--help"); err != nil {
+		t.Fatal(err)
+	}
+	if out := ta.out.String(); !strings.Contains(out, "--issuer-url") || strings.Contains(out, "--issuer-uri") {
+		t.Errorf("help %q", out)
 	}
 }
 
 func TestCreateDryRunPrintsAndSendsNothing(t *testing.T) {
 	fs := newFakeServer(t)
 	ta := newTestApp(fs, "")
-	if err := ta.run("issuer", "create", "ci", "--issuer-uri", "https://ci.example.com", "--dry-run"); err != nil {
+	if err := ta.run("issuer", "create", "ci", "--issuer-url", "https://ci.example.com", "--dry-run"); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{"kind: WorkloadIdentityIssuer", "apiVersion: iam.miloapis.com/v1alpha1", "source: Discovery"} {
@@ -145,7 +184,7 @@ func TestCreateDryRunPrintsAndSendsNothing(t *testing.T) {
 
 func TestCreateAnExistingName(t *testing.T) {
 	ta := newTestApp(newFakeServer(t, newIssuer("ci", "https://ci.example.com", sourceDiscovery)), "")
-	err := ta.run("issuer", "create", "ci", "--issuer-uri", "https://ci.example.com")
+	err := ta.run("issuer", "create", "ci", "--issuer-url", "https://ci.example.com")
 	if exitCode(err) != exitConflict || !strings.Contains(err.Error(), `"ci" already exists in project acme-prod`) {
 		t.Errorf("got %v", err)
 	}
@@ -154,7 +193,7 @@ func TestCreateAnExistingName(t *testing.T) {
 func TestCreateWait(t *testing.T) {
 	keys := testKeySet(t, "k1")
 	file := writeFile(t, keys)
-	args := []string{"issuer", "create", "ci", "--issuer-uri", "https://ci.example.com", "--keys-file", file, "--wait"}
+	args := []string{"issuer", "create", "ci", "--issuer-url", "https://ci.example.com", "--keys-file", file, "--wait"}
 
 	t.Run("Ready", func(t *testing.T) {
 		fs := newFakeServer(t)
@@ -321,7 +360,7 @@ func TestShowExplainsEachState(t *testing.T) {
 		{"a control plane that doesn't fetch keys", withStatus(newIssuer("ci", "https://ci.example.com", sourceDiscovery), "",
 			"Ready=False/KeySourceNotSupported"), []string{"key fetching is off", "gives it a new UID", "must then be made again",
 			"datumctl iam issuer delete ci --project acme-prod",
-			"issuer create ci --issuer-uri https://ci.example.com --keys-file FILE --project acme-prod"}},
+			"issuer create ci --issuer-url https://ci.example.com --keys-file FILE --project acme-prod"}},
 		{"status behind the spec", behindSpec, []string{"status describes 1", "hasn't reported on the latest change"}},
 		{"an unknown reason", withStatus(newIssuer("ci", "https://ci.example.com", sourceDiscovery), "",
 			"Ready=False/SomethingNew"), []string{"See the Ready condition's message."}},
@@ -707,7 +746,7 @@ func TestAKeyWriteRefusalShowsNoServerText(t *testing.T) {
 	keys := writeFile(t, testKeySet(t, "k1"))
 	for status, refusal := range refusals {
 		for verb, args := range map[string][]string{
-			"create":   {"issuer", "create", "ci", "--issuer-uri", "https://ci.example.com", "--keys-file", keys},
+			"create":   {"issuer", "create", "ci", "--issuer-url", "https://ci.example.com", "--keys-file", keys},
 			"set-keys": {"issuer", "set-keys", "ci", "--keys-file", keys},
 		} {
 			t.Run(status+" "+verb, func(t *testing.T) {
@@ -734,8 +773,9 @@ func TestAKeyWriteRefusalShowsNoServerText(t *testing.T) {
 // An empty value, as from an unset script variable, never changes the key source asked for.
 func TestEmptyKeyFlagsAreRefused(t *testing.T) {
 	for name, args := range map[string][]string{
-		"create --keys-file":   {"issuer", "create", "ci", "--issuer-uri", "https://ci.example.com", "--keys-file", ""},
-		"create --jwks-url":    {"issuer", "create", "ci", "--issuer-uri", "https://ci.example.com", "--jwks-url", ""},
+		"create --keys-file":   {"issuer", "create", "ci", "--issuer-url", "https://ci.example.com", "--keys-file", ""},
+		"create --jwks-url":    {"issuer", "create", "ci", "--issuer-url", "https://ci.example.com", "--jwks-url", ""},
+		"create --issuer-url":  {"issuer", "create", "ci", "--issuer-url", ""},
 		"create --issuer-uri":  {"issuer", "create", "ci", "--issuer-uri", ""},
 		"set-keys --keys-file": {"issuer", "set-keys", "ci", "--keys-file", ""},
 	} {
@@ -770,7 +810,7 @@ func TestReadyClaimsNeedCurrentStatus(t *testing.T) {
 			return true, watch.NewFake(), nil
 		})
 		ta := newTestApp(fs, "")
-		err := ta.run("issuer", "create", "ci", "--issuer-uri", "https://ci.example.com",
+		err := ta.run("issuer", "create", "ci", "--issuer-url", "https://ci.example.com",
 			"--keys-file", writeFile(t, testKeySet(t, "k1")), "--wait", "--timeout", "300ms")
 		if exitCode(err) != exitTimeout {
 			t.Errorf("got %v, want a timeout rather than Ready", err)
@@ -815,7 +855,7 @@ func TestCreateWaitAndSetKeysCheckWhatTheyWrite(t *testing.T) {
 			report(u, true, "KeySetVerified", "the key set is verified", other)
 		}
 		ta := newTestApp(fs, "")
-		err := ta.run("issuer", "create", "ci", "--issuer-uri", "https://ci.example.com",
+		err := ta.run("issuer", "create", "ci", "--issuer-url", "https://ci.example.com",
 			"--keys-file", writeFile(t, testKeySet(t, "k1")), "--wait")
 		if exitCode(err) != exitConflict || !strings.Contains(err.Error(), "key source is no longer the one created") {
 			t.Errorf("got %v", err)

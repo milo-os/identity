@@ -9,7 +9,7 @@ signs. What those tokens may do is granted separately, by the services that acce
 
 ```bash
 # Register a Kubernetes cluster's token issuer, its public keys pasted in, and wait until it is Ready
-datumctl iam issuer create build-cluster --issuer-uri https://oidc.build.example.com \
+datumctl iam issuer create build-cluster --issuer-url https://oidc.build.example.com \
   --keys-file cluster-keys.json --wait
 
 # See where it stands, and what to do next

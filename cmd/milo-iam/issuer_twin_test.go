@@ -38,7 +38,7 @@ func deletingIssuer(u *unstructured.Unstructured) *unstructured.Unstructured {
 // names it, and sends nothing.
 func TestCreateRefusesAnEnabledIssuersAddress(t *testing.T) {
 	fs := newFakeServer(t, newIssuer("old", twinURI, sourceDiscovery))
-	err := newTestApp(fs, "").run("issuer", "create", "new", "--issuer-uri", twinURI)
+	err := newTestApp(fs, "").run("issuer", "create", "new", "--issuer-url", twinURI)
 	ce := toCLIError(err)
 	if ce.code != exitConflict || !strings.Contains(ce.msg, "issuer old in project acme-prod already has the address "+twinURI) ||
 		!strings.Contains(ce.fix, "datumctl iam issuer disable old --project acme-prod") || !strings.Contains(ce.fix, "--force") {
@@ -53,7 +53,7 @@ func TestCreateRefusesAnEnabledIssuersAddress(t *testing.T) {
 func TestCreateBesideADisabledIssuerSaysSo(t *testing.T) {
 	fs := newFakeServer(t, disabledIssuer(newIssuer("old", twinURI, sourceDiscovery)))
 	ta := newTestApp(fs, "")
-	if err := ta.run("issuer", "create", "new", "--issuer-uri", twinURI); err != nil {
+	if err := ta.run("issuer", "create", "new", "--issuer-url", twinURI); err != nil {
 		t.Fatal(err)
 	}
 	if fs.get("new") == nil || !strings.Contains(ta.err.String(), "Note: issuer old has the same address and is disabled") {
@@ -67,7 +67,7 @@ func TestCreateComparesAddressesAsConsumersDo(t *testing.T) {
 		newIssuer("slash", twinURI+"/", sourceDiscovery),
 		deletingIssuer(newIssuer("going", twinURI, sourceDiscovery)))
 	ta := newTestApp(fs, "")
-	if err := ta.run("issuer", "create", "new", "--issuer-uri", twinURI); err != nil {
+	if err := ta.run("issuer", "create", "new", "--issuer-url", twinURI); err != nil {
 		t.Fatal(err)
 	}
 	if ta.err.Len() != 0 {
@@ -77,7 +77,7 @@ func TestCreateComparesAddressesAsConsumersDo(t *testing.T) {
 
 func TestCreateForceSkipsTheCheck(t *testing.T) {
 	fs := newFakeServer(t, newIssuer("old", twinURI, sourceDiscovery))
-	if err := newTestApp(fs, "").run("issuer", "create", "new", "--issuer-uri", twinURI, "--force"); err != nil {
+	if err := newTestApp(fs, "").run("issuer", "create", "new", "--issuer-url", twinURI, "--force"); err != nil {
 		t.Fatal(err)
 	}
 	if fs.get("new") == nil || wrote(fs, "list") != 0 {
@@ -91,14 +91,14 @@ func TestCreateFailsWhenItCannotCheck(t *testing.T) {
 	fs.client.PrependReactor("list", "workloadidentityissuers", func(clienttesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "iam.miloapis.com", Resource: "workloadidentityissuers"}, "", nil)
 	})
-	ce := toCLIError(newTestApp(fs, "").run("issuer", "create", "new", "--issuer-uri", twinURI))
+	ce := toCLIError(newTestApp(fs, "").run("issuer", "create", "new", "--issuer-url", twinURI))
 	if ce.code != exitForbidden || !strings.Contains(ce.msg, "cannot read the project's issuers") || !strings.Contains(ce.fix, "--force") {
 		t.Errorf("got %d %q, fix %q", ce.code, ce.msg, ce.fix)
 	}
 	if n := wrote(fs, "create"); n != 0 {
 		t.Errorf("sent %d creates", n)
 	}
-	if err := newTestApp(fs, "").run("issuer", "create", "new", "--issuer-uri", twinURI, "--force"); err != nil {
+	if err := newTestApp(fs, "").run("issuer", "create", "new", "--issuer-url", twinURI, "--force"); err != nil {
 		t.Errorf("--force: %v", err)
 	}
 }
@@ -106,7 +106,7 @@ func TestCreateFailsWhenItCannotCheck(t *testing.T) {
 func TestCreateDryRunSaysItDidNotCheck(t *testing.T) {
 	fs := newFakeServer(t, newIssuer("old", twinURI, sourceDiscovery))
 	ta := newTestApp(fs, "")
-	if err := ta.run("issuer", "create", "new", "--issuer-uri", twinURI, "--dry-run"); err != nil {
+	if err := ta.run("issuer", "create", "new", "--issuer-url", twinURI, "--dry-run"); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(ta.err.String(), "no other issuer was checked") || len(fs.client.Actions()) != 0 {

@@ -17,7 +17,7 @@ task plugin:build   # or: go build -o bin/milo-iam ./cmd/milo-iam
 ## Commands
 
 ```text
-milo-iam issuer create NAME --issuer-uri URL [--discovery | --jwks-url URL | --keys-file FILE]
+milo-iam issuer create NAME --issuer-url URL [--discovery | --jwks-url URL | --keys-file FILE]
                        [--required-claim NAME=VALUE ...] [--max-token-lifetime DURATION]
                        [--wait [--timeout DURATION]] [--dry-run] [--force]
 milo-iam issuer list [--watch]
@@ -28,6 +28,8 @@ milo-iam issuer set-keys NAME --keys-file FILE [--no-wait] [--timeout DURATION]
 milo-iam issuer delete NAME [--yes]
 milo-iam version
 ```
+
+`--issuer-uri`, the API field's name, is accepted as the same flag as `--issuer-url`.
 
 Aliases: `issuers` for `issuer`, `ls` for `list`, `describe` for `show`, `rm` for `delete`.
 
@@ -51,7 +53,7 @@ Keys from a URL are fetched where the control plane's key fetching is on. Where 
 # A Kubernetes cluster's issuer, with its public keys pasted in
 kubectl get --raw /openid/v1/jwks > cluster-keys.json
 datumctl iam issuer create build-cluster \
-  --issuer-uri https://oidc.build.example.com --keys-file cluster-keys.json --wait
+  --issuer-url https://oidc.build.example.com --keys-file cluster-keys.json --wait
 ```
 
 `issuer create` returns once the issuer is registered. `--wait` waits until the controller reports on it, and fails

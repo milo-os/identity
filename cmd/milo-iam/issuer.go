@@ -67,6 +67,7 @@ issuer's status, which is what every consumer of the issuer reads.`,
 func newIssuerCreateCommand(a *app) *cobra.Command {
 	var (
 		uri         string
+		uriAlias    string
 		discovery   bool
 		jwksURL     string
 		keysFile    string
@@ -78,7 +79,7 @@ func newIssuerCreateCommand(a *app) *cobra.Command {
 		force       bool
 	)
 	cmd := &cobra.Command{
-		Use:   "create NAME --issuer-uri URL [--discovery | --jwks-url URL | --keys-file FILE]",
+		Use:   "create NAME --issuer-url URL [--discovery | --jwks-url URL | --keys-file FILE]",
 		Short: "Register an issuer",
 		Long: `Register an issuer whose tokens the project's workloads present.
 
@@ -103,14 +104,14 @@ issuers first, so two commands at once can both pass it.`,
 		Example: `  # A Kubernetes cluster's issuer, its public keys pasted in
   kubectl get --raw /openid/v1/jwks > cluster-keys.json
   datumctl iam issuer create build-cluster \
-    --issuer-uri https://oidc.build.example.com --keys-file cluster-keys.json --wait
+    --issuer-url https://oidc.build.example.com --keys-file cluster-keys.json --wait
 
   # A managed cluster's issuer, its keys fetched through its discovery document
   datumctl iam issuer create prod-cluster \
-    --issuer-uri https://oidc.eks.us-west-2.amazonaws.com/id/EXAMPLED539D4633E53DE1B71EXAMPLE
+    --issuer-url https://oidc.eks.us-west-2.amazonaws.com/id/EXAMPLED539D4633E53DE1B71EXAMPLE
 
   # Accept only tokens that carry a claim value
-  datumctl iam issuer create ci --issuer-uri https://ci.example.com \
+  datumctl iam issuer create ci --issuer-url https://ci.example.com \
     --required-claim repository_owner_id=1234`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -119,10 +120,20 @@ issuers first, so two commands at once can both pass it.`,
 				return usageErrorf("invalid issuer name %q: %s", name, strings.Join(errs, "; "))
 			}
 			// An empty value, as from an unset script variable, must never change the key source asked for.
-			for flag, value := range map[string]string{"issuer-uri": uri, "jwks-url": jwksURL, "keys-file": keysFile} {
+			for flag, value := range map[string]string{"issuer-url": uri, "issuer-uri": uriAlias, "jwks-url": jwksURL,
+				"keys-file": keysFile} {
 				if cmd.Flags().Changed(flag) && value == "" {
 					return usageErrorf("--%s is empty", flag)
 				}
+			}
+			// --issuer-uri, the API field's name, is still accepted for --issuer-url.
+			switch url, alias := cmd.Flags().Changed("issuer-url"), cmd.Flags().Changed("issuer-uri"); {
+			case url && alias && uri != uriAlias:
+				return usageErrorf("--issuer-url and --issuer-uri name different addresses; give one")
+			case alias:
+				uri = uriAlias
+			case !url:
+				return usageErrorf("--issuer-url is required")
 			}
 			chosen := 0
 			for _, set := range []bool{discovery, jwksURL != "", keysFile != ""} {
@@ -241,7 +252,9 @@ issuers first, so two commands at once can both pass it.`,
 		},
 	}
 	f := cmd.Flags()
-	f.StringVar(&uri, "issuer-uri", "", "The issuer's URL, exactly as its tokens' iss claim names it (required)")
+	f.StringVar(&uri, "issuer-url", "", "The issuer's URL, exactly as its tokens' iss claim names it (required)")
+	f.StringVar(&uriAlias, "issuer-uri", "", "The same as --issuer-url")
+	_ = f.MarkHidden("issuer-uri")
 	f.BoolVar(&discovery, "discovery", false, "Fetch keys through the issuer's discovery document (the default)")
 	f.StringVar(&jwksURL, "jwks-url", "", "Fetch keys from this key set URL")
 	f.StringVar(&keysFile, "keys-file", "", `A JSON Web Key Set file holding the issuer's public keys ("-" for standard input)`)
@@ -251,7 +264,6 @@ issuers first, so two commands at once can both pass it.`,
 	f.BoolVar(&wait, "wait", false, "Wait until the controller reports on the issuer, and fail unless it is Ready")
 	f.DurationVar(&timeout, "timeout", defaultWait, "How long --wait waits")
 	f.BoolVar(&force, "force", false, "Create it even when another enabled issuer has the same address; both then stop working")
-	_ = cmd.MarkFlagRequired("issuer-uri")
 	return cmd
 }
 
