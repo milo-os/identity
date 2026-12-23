@@ -601,6 +601,21 @@ func TestDeleteConfirms(t *testing.T) {
 	}
 }
 
+// TestDeleteEscapesTheAddressItConfirms: the issuer's address comes from the API, which accepts a bidirectional
+// override in it, so the prompt prints it escaped, and the address being confirmed can't display reordered.
+func TestDeleteEscapesTheAddressItConfirms(t *testing.T) {
+	fs := newFakeServer(t, newIssuer("ci", "https://ci.example.com/\u202emoc.elpmaxe", sourceDiscovery))
+	ta := newTestApp(fs, "ci\n")
+	ta.app.interactive = func() bool { return true }
+	if err := ta.run("issuer", "delete", "ci"); err != nil {
+		t.Fatal(err)
+	}
+	prompt := ta.err.String()
+	if rawControl(prompt) || !strings.Contains(prompt, `https://ci.example.com/\u202emoc.elpmaxe`) {
+		t.Errorf("the prompt printed the address raw, or not at all:\n%s", prompt)
+	}
+}
+
 func TestDeleteYes(t *testing.T) {
 	fs := newFakeServer(t, newIssuer("ci", "https://ci.example.com", sourceDiscovery))
 	ta := newTestApp(fs, "")

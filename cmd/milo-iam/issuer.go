@@ -858,7 +858,7 @@ on, it refuses unless --yes.`,
 				return getError(err, name, t)
 			}
 			prompt := fmt.Sprintf("Deleting issuer %s (%s) in %s. Workloads presenting its tokens lose access once "+
-				"consumers read the change.", name, orDash(issuerURI(current)), t.where())
+				"consumers read the change.", name, printable(orDash(issuerURI(current))), t.where())
 			if err := a.confirmTyped(name, prompt, yes); err != nil {
 				return err
 			}
