@@ -52,7 +52,18 @@ Output is a table by default; -o json|yaml prints the API objects, for scripts.`
 
 	root.AddCommand(newIssuerCommand(a))
 	root.AddCommand(newVersionCommand(a.io))
+	initHelpFlags(root)
 	return root
+}
+
+// initHelpFlags gives every command its --help flag now. cobra otherwise adds it only after finding the command, and
+// while finding it doesn't know that --help takes no value, so in "iam --help --kubeconfig FILE" it took --kubeconfig
+// as the value of --help and FILE as a command.
+func initHelpFlags(c *cobra.Command) {
+	c.InitDefaultHelpFlag()
+	for _, sub := range c.Commands() {
+		initHelpFlags(sub)
+	}
 }
 
 func newVersionCommand(streams IOStreams) *cobra.Command {
