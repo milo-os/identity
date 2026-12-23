@@ -75,6 +75,7 @@ func newIssuerCreateCommand(a *app) *cobra.Command {
 		dryRun      bool
 		wait        bool
 		timeout     time.Duration
+		force       bool
 	)
 	cmd := &cobra.Command{
 		Use:   "create NAME --issuer-uri URL [--discovery | --jwks-url URL | --keys-file FILE]",
@@ -93,7 +94,13 @@ project, or, where the control plane supports network rules, once an enabled
 network rule names the issuer.
 
 The command returns once the issuer is registered. --wait waits until the
-controller reports on it, and fails unless the issuer is Ready.`,
+controller reports on it, and fails unless the issuer is Ready.
+
+It refuses an address another enabled issuer in the project already has:
+consumers leave out both of two such issuers, so tokens from either stop
+working. A disabled one is no rival, so an issuer can be replaced by disabling
+it, creating the new one, then deleting the old. The check reads the project's
+issuers first, so two commands at once can both pass it.`,
 		Example: `  # A Kubernetes cluster's issuer, its public keys pasted in
   kubectl get --raw /openid/v1/jwks > cluster-keys.json
   datumctl iam issuer create build-cluster \
@@ -163,12 +170,27 @@ controller reports on it, and fails unless the issuer is Ready.`,
 				if format != outputJSON {
 					format = outputYAML
 				}
-				return printObject(a.io.Out, format, obj.Object)
+				if err := printObject(a.io.Out, format, obj.Object); err != nil {
+					return err
+				}
+				_, err := fmt.Fprintln(a.io.ErrOut, "Dry run: nothing was sent, and no other issuer was checked for the same address.")
+				return err
 			}
 
 			ri, t, err := a.issuers()
 			if err != nil {
 				return err
+			}
+			var disabledTwin string
+			if !force {
+				list, err := ri.List(cmd.Context(), metav1.ListOptions{})
+				if err != nil {
+					return twinCheckError(err, t)
+				}
+				if twin := twinIssuer(list.Items, name, uri, true); twin != "" {
+					return twinError(twin, uri, t, "create")
+				}
+				disabledTwin = twinIssuer(list.Items, name, uri, false)
 			}
 			created, err := ri.Create(cmd.Context(), obj, metav1.CreateOptions{})
 			switch {
@@ -181,6 +203,10 @@ controller reports on it, and fails unless the issuer is Ready.`,
 				return keyWriteError(err, name, t)
 			case err != nil:
 				return classifyError(err)
+			}
+			if disabledTwin != "" {
+				_, _ = fmt.Fprintf(a.io.ErrOut, "Note: issuer %s has the same address and is disabled. While both are enabled, neither "+
+					"works: delete %s once this one replaces it.\n", printable(disabledTwin), printable(disabledTwin))
 			}
 			if !wait {
 				return a.emit(created, func() error {
@@ -224,6 +250,7 @@ controller reports on it, and fails unless the issuer is Ready.`,
 	f.BoolVar(&dryRun, "dry-run", false, "Print the issuer as it would be sent, and send nothing")
 	f.BoolVar(&wait, "wait", false, "Wait until the controller reports on the issuer, and fail unless it is Ready")
 	f.DurationVar(&timeout, "timeout", defaultWait, "How long --wait waits")
+	f.BoolVar(&force, "force", false, "Create it even when another enabled issuer has the same address; both then stop working")
 	_ = cmd.MarkFlagRequired("issuer-uri")
 	return cmd
 }
@@ -580,6 +607,7 @@ func newIssuerDisabledCommand(a *app, disable bool) *cobra.Command {
 	var (
 		noWait  bool
 		timeout time.Duration
+		force   bool
 	)
 	verb, short, patch := "enable", "Enable a disabled issuer", `{"spec":{"disabled":null}}`
 	if disable {
@@ -598,9 +626,56 @@ It waits until the controller reports on the change, unless --no-wait.`,
 			if err != nil {
 				return err
 			}
-			u, err := ri.Patch(cmd.Context(), name, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
-			if err != nil {
-				return getError(err, name, t)
+			var u *unstructured.Unstructured
+			if !disable && !force {
+				// Enable exactly the issuer checked: the patch carries the resourceVersion listed, and a conflict reads
+				// again, so one created under the name since, unchecked, is never enabled.
+				var checked types.UID
+				for attempt := 1; ; attempt++ {
+					list, err := ri.List(cmd.Context(), metav1.ListOptions{})
+					if err != nil {
+						return twinCheckError(err, t)
+					}
+					var seen *unstructured.Unstructured
+					for i := range list.Items {
+						if list.Items[i].GetName() == name {
+							seen = &list.Items[i]
+						}
+					}
+					switch {
+					case seen == nil:
+						return newCLIError(exitNotFound, fmt.Sprintf("no issuer %q in %s", name, t.where())).
+							withFix("list the project's issuers with: datumctl iam issuer list" + t.again())
+					case checked != "" && seen.GetUID() != checked:
+						return newCLIError(exitConflict, fmt.Sprintf("issuer %s was deleted and recreated while it was being "+
+							"enabled; nothing was enabled", name)).
+							withFix("see the new one with: datumctl iam issuer show " + name + t.again() + ", then enable it if it's the one meant.")
+					}
+					checked = seen.GetUID()
+					if uri := issuerURI(seen); uri != "" {
+						if twin := twinIssuer(list.Items, name, uri, true); twin != "" {
+							return twinError(twin, uri, t, "enable")
+						}
+					}
+					body := fmt.Sprintf(`{"metadata":{"resourceVersion":%q},"spec":{"disabled":null}}`, seen.GetResourceVersion())
+					u, err = ri.Patch(cmd.Context(), name, types.MergePatchType, []byte(body), metav1.PatchOptions{})
+					if apierrors.IsConflict(err) && attempt < 3 {
+						continue
+					}
+					if apierrors.IsConflict(err) {
+						return newCLIError(exitConflict, fmt.Sprintf("issuer %s kept changing while it was being enabled; "+
+							"nothing was enabled", name)).withFix("try again: datumctl iam issuer enable " + name + t.again())
+					}
+					if err != nil {
+						return getError(err, name, t)
+					}
+					break
+				}
+			} else {
+				u, err = ri.Patch(cmd.Context(), name, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
+				if err != nil {
+					return getError(err, name, t)
+				}
 			}
 			if !noWait {
 				took := func(u *unstructured.Unstructured) bool { return specDisabled(u) == disable }
@@ -634,7 +709,53 @@ It waits until the controller reports on the change, unless --no-wait.`,
 	}
 	cmd.Flags().BoolVar(&noWait, "no-wait", false, "Return once the change is written")
 	cmd.Flags().DurationVar(&timeout, "timeout", defaultWait, "How long to wait for the controller")
+	if !disable {
+		cmd.Long += `
+
+It refuses while another enabled issuer in the project has the same address:
+consumers leave out both of two such issuers, so tokens from either stop
+working. The check reads the project's issuers first, so it can race.`
+		cmd.Flags().BoolVar(&force, "force", false, "Enable it even when another enabled issuer has the same address; both then stop working")
+	}
 	return cmd
+}
+
+// twinIssuer names another issuer in items with the address uri, compared exactly, as consumers compare it, and not
+// being deleted: an enabled one when enabled is true, else a disabled one; "" if there is none. Consumers leave out
+// both of two enabled issuers with one address, so tokens from either stop working; a disabled one is no rival.
+func twinIssuer(items []unstructured.Unstructured, name, uri string, enabled bool) string {
+	for i := range items {
+		u := &items[i]
+		if u.GetName() == name || u.GetDeletionTimestamp() != nil || issuerURI(u) != uri {
+			continue
+		}
+		if specDisabled(u) != enabled {
+			return u.GetName()
+		}
+	}
+	return ""
+}
+
+// twinError refuses to verb an issuer whose address the enabled issuer twin already has.
+func twinError(twin, uri string, t *target, verb string) *cliError {
+	return newCLIError(exitConflict, fmt.Sprintf("issuer %s in %s already has the address %s and is enabled; "+
+		"consumers leave out both of two enabled issuers with one address", twin, t.where(), uri)).
+		withFix(fmt.Sprintf("to replace it, disable it first (datumctl iam issuer disable %s%s), %s this one, then delete it; "+
+			"--force %ss it anyway, and then neither works.", twin, t.again(), verb, verb))
+}
+
+// twinCheckError reports that the issuers couldn't be read to look for one with the same address.
+func twinCheckError(err error, t *target) *cliError {
+	if apierrors.IsNotFound(err) {
+		return notServedError(t, err)
+	}
+	ce := classifyError(err)
+	out := newCLIError(ce.code, "cannot read the project's issuers to check that no other enabled issuer has this address: "+ce.msg).
+		withFix(ce.fix).withCause(err)
+	if apierrors.IsForbidden(err) {
+		out.fix = "ask for a role that can list the project's issuers, or pass --force to skip the check."
+	}
+	return out
 }
 
 // ---------------------------------------------------------------------------

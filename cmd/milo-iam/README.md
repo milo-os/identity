@@ -19,11 +19,11 @@ task plugin:build   # or: go build -o bin/milo-iam ./cmd/milo-iam
 ```text
 milo-iam issuer create NAME --issuer-uri URL [--discovery | --jwks-url URL | --keys-file FILE]
                        [--required-claim NAME=VALUE ...] [--max-token-lifetime DURATION]
-                       [--wait [--timeout DURATION]] [--dry-run]
+                       [--wait [--timeout DURATION]] [--dry-run] [--force]
 milo-iam issuer list [--watch]
 milo-iam issuer show NAME
 milo-iam issuer disable NAME [--no-wait] [--timeout DURATION]
-milo-iam issuer enable NAME [--no-wait] [--timeout DURATION]
+milo-iam issuer enable NAME [--no-wait] [--timeout DURATION] [--force]
 milo-iam issuer set-keys NAME --keys-file FILE [--no-wait] [--timeout DURATION]
 milo-iam issuer delete NAME [--yes]
 milo-iam version
@@ -116,6 +116,11 @@ client.
   read and the write, it changes nothing and exits 5. It fails (exit 7) when a key it sent isn't published in the
   issuer's status. The default wait checks publication in status only: confirm the rollout to consumers before
   switching signers (`--no-wait` skips even that check).
+- **One address, one enabled issuer:** `issuer create` and `issuer enable` refuse an address another enabled issuer in
+  the project already has (exit 5), naming it, since consumers leave out both of two such issuers. A disabled one is no
+  rival, so an issuer can be replaced: disable it, create the new one, then delete the old. `--force` skips the check,
+  a failed read of the issuers fails the command, and `--dry-run` checks nothing. The check reads first, so two
+  commands at once can both pass it.
 - **Deleting:** `issuer delete` asks you to type the issuer's name. Without a terminal, it refuses unless `--yes`.
   It deletes only the issuer it read, not one recreated under the same name meanwhile.
 - **Waiting:** `disable`, `enable`, `set-keys` and `create --wait` wait until the controller reports on the change
@@ -142,7 +147,7 @@ none can split a row or add a line. `-o json` and `-o yaml` print it unchanged.
 | 2 | IAM_USAGE | invalid flags or arguments, or no project |
 | 3 | IAM_FORBIDDEN | not authenticated, or not authorized |
 | 4 | IAM_NOT_FOUND | no such issuer, or the control plane doesn't serve the API |
-| 5 | IAM_CONFLICT | the name is taken, or another write undid the change while waiting |
+| 5 | IAM_CONFLICT | the name is taken, another enabled issuer has the address, or another write undid the change while waiting |
 | 6 | IAM_INVALID | the API refused the issuer |
 | 7 | IAM_NOT_READY | after a wait, the controller reports the issuer not Ready, or a key sent wasn't published |
 | 8 | IAM_UNAVAILABLE | the API couldn't be reached |
