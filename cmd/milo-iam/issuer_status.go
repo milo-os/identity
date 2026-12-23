@@ -206,9 +206,6 @@ func notReadyStep(u *unstructured.Unstructured, reason, again string) string {
 	case "KeySetStale":
 		return "No key fetch has succeeded for longer than the controller keeps a key set, so the keys were cleared " +
 			"(see the Ready message). The next successful fetch restores them."
-	case "DomainsUnreadable":
-		return "This project's Domains can't be read, so the controller can't confirm the issuer's host is " +
-			"verified. If it lasts, check the project's Domains."
 	case "Disabled":
 		return fmt.Sprintf("The issuer is disabled. To enable it: datumctl iam issuer enable %s%s", name, again)
 	}
