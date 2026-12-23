@@ -358,9 +358,9 @@ func TestShowExplainsEachState(t *testing.T) {
 		{"an older controller's idle fetching", withStatus(newIssuer("ci", "https://ci.example.com", sourceDiscovery), "",
 			"Ready=False/NotInUse"), []string{"State:", "NotInUse", "See the Ready condition's message."}},
 		{"a control plane that doesn't fetch keys", withStatus(newIssuer("ci", "https://ci.example.com", sourceDiscovery), "",
-			"Ready=False/KeySourceNotSupported"), []string{"key fetching is off", "gives it a new UID", "must then be made again",
-			"datumctl iam issuer delete ci --project acme-prod",
-			"issuer create ci --issuer-url https://ci.example.com --keys-file FILE --project acme-prod"}},
+			"Ready=False/KeySourceNotSupported"), []string{"key fetching is off", "keeps its UID, required claims and token lifetime",
+			"stops following its own key rotation",
+			"datumctl iam issuer set-keys ci --keys-file FILE --switch-to-inline --project acme-prod"}},
 		{"status behind the spec", behindSpec, []string{"status describes 1", "hasn't reported on the latest change"}},
 		{"an unknown reason", withStatus(newIssuer("ci", "https://ci.example.com", sourceDiscovery), "",
 			"Ready=False/SomethingNew"), []string{"See the Ready condition's message."}},
@@ -400,13 +400,19 @@ func TestShowNextStepForReadyIssuers(t *testing.T) {
 			[]string{"NoVerifiedDomain"}, []string{"Next step", "Domain for"}},
 		{"discovery failed, keys kept", unverified(sourceDiscovery, "Ready=True/DiscoveryFailed"),
 			[]string{"The last refresh of its keys failed", "until the time the Ready message gives"},
-			[]string{"Domain for", "24 hours"}},
+			[]string{"Domain for", "24 hours", "--switch-to-inline"}},
 		{"another issuer named, keys kept", unverified(sourceDiscovery, "Ready=True/DiscoveryIssuerMismatch"),
 			[]string{"The last refresh of its keys failed"}, []string{"Domain for"}},
-		{"the key fetch failed, keys kept", unverified(sourceDiscovery, "Ready=True/KeySetFetchFailed"),
-			[]string{"The last refresh of its keys failed"}, []string{"Domain for", "24 hours"}},
-		{"keys expired", withStatus(newIssuer("ci", "https://ci.example.com", sourceDiscovery), "", "Ready=False/KeySetStale"),
-			[]string{"longer than the controller keeps a key set"}, []string{"24 hours"}},
+		{"the key fetch failed, or fetching is off, keys kept", unverified(sourceDiscovery, "Ready=True/KeySetFetchFailed"),
+			[]string{"The last refresh of its keys failed", "Where key fetching is off, paste its keys before then",
+				"datumctl iam issuer set-keys ci --keys-file FILE --switch-to-inline --project acme-prod"},
+			[]string{"Domain for", "24 hours", "issuer delete"}},
+		{"keys expired, or fetching off and the fetched keys ran out", withStatus(newIssuer("ci", "https://ci.example.com", sourceDiscovery), "",
+			"Ready=False/KeySetStale"),
+			[]string{"longer than the controller keeps a key set", "the next successful fetch restores them",
+				"Where key fetching is off, there is no next fetch",
+				"datumctl iam issuer set-keys ci --keys-file FILE --switch-to-inline --project acme-prod"},
+			[]string{"24 hours", "issuer delete"}},
 		{"an older control plane", withStatus(newIssuer("ci", "https://ci.example.com", sourceDiscovery), "",
 			"Ready=False/KeySourceNotSupported"), []string{"Key set URL:", "--keys-file"}, []string{"Last attempt", "InUse"}},
 	}
@@ -568,8 +574,87 @@ func TestSetKeysRefusesKeysFromAURL(t *testing.T) {
 	fs := newFakeServer(t, newIssuer("ci", "https://ci.example.com", sourceDiscovery))
 	ta := newTestApp(fs, "")
 	err := ta.run("issuer", "set-keys", "ci", "--keys-file", writeFile(t, testKeySet(t, "k1")))
-	if exitCode(err) != exitUsage || !strings.Contains(err.Error(), "replaces pasted keys only") {
+	if exitCode(err) != exitUsage || !strings.Contains(err.Error(), "takes its keys from a URL (Discovery)") {
 		t.Errorf("got %v", err)
+	}
+	if ce, ok := err.(*cliError); !ok || !strings.Contains(ce.fix, "--switch-to-inline") {
+		t.Errorf("the fix doesn't name --switch-to-inline: %v", err)
+	}
+	if got := source(fs.get("ci")); got != sourceDiscovery {
+		t.Errorf("source %s after a refusal", got)
+	}
+	// set-keys has no --yes, so nothing but --switch-to-inline changes where the keys come from.
+	err = ta.run("issuer", "set-keys", "ci", "--keys-file", writeFile(t, testKeySet(t, "k1")), "--yes")
+	if exitCode(err) != exitUsage || source(fs.get("ci")) != sourceDiscovery {
+		t.Errorf("with --yes: %v, source %s", err, source(fs.get("ci")))
+	}
+}
+
+// TestSetKeysSwitchesToInlineInPlace: --switch-to-inline turns an issuer whose keys come from a URL into one with these
+// pasted keys, keeping the object (its UID), its required claims and token lifetime, and warns that it stops
+// following its own rotation.
+func TestSetKeysSwitchesToInlineInPlace(t *testing.T) {
+	for _, src := range []string{sourceDiscovery, sourceExplicitURL} {
+		t.Run(src, func(t *testing.T) {
+			u := newIssuer("ci", "https://ci.example.com", src)
+			_ = unstructured.SetNestedField(u.Object, map[string]any{"repository_owner_id": "1234"}, "spec", "requiredClaims")
+			_ = unstructured.SetNestedField(u.Object, "1h0m0s", "spec", "maxTokenLifetime")
+			fs := newFakeServer(t, u)
+			uid := fs.get("ci").GetUID()
+			fs.controller = reportReady("")
+			ta := newTestApp(fs, "")
+			keys := testKeySet(t, "k2")
+			if err := ta.run("issuer", "set-keys", "ci", "--keys-file", writeFile(t, keys), "--switch-to-inline"); err != nil {
+				t.Fatal(err)
+			}
+			got := fs.get("ci")
+			if source(got) != sourceInline || str(got, "spec", "oidc", "jwks", "inline") != keys {
+				t.Errorf("not switched: source %s", source(got))
+			}
+			if _, found, _ := unstructured.NestedFieldNoCopy(got.Object, "spec", "oidc", "jwks", "explicitUrl"); found {
+				t.Error("explicitUrl kept beside pasted keys")
+			}
+			if got.GetUID() != uid || str(got, "spec", "requiredClaims", "repository_owner_id") != "1234" ||
+				str(got, "spec", "maxTokenLifetime") != "1h0m0s" || issuerURI(got) != "https://ci.example.com" {
+				t.Errorf("the issuer wasn't kept as it was: %v", got.Object["spec"])
+			}
+			if !strings.Contains(ta.err.String(), "no longer follows its own key rotation") {
+				t.Errorf("no warning: %q", ta.err.String())
+			}
+			if !strings.Contains(ta.out.String(), "Issuer ci now takes pasted keys, and publishes 1 key(s): k2") {
+				t.Errorf("output %q", ta.out.String())
+			}
+		})
+	}
+}
+
+// TestSetKeysWarnsOnlyAfterTheSwitchIsWritten: a switch that isn't written prints no warning that rotation stopped.
+func TestSetKeysWarnsOnlyAfterTheSwitchIsWritten(t *testing.T) {
+	u := newIssuer("ci", "https://ci.example.com", sourceDiscovery)
+	now := metav1.Now()
+	u.SetDeletionTimestamp(&now)
+	fs := newFakeServer(t, u)
+	ta := newTestApp(fs, "")
+	err := ta.run("issuer", "set-keys", "ci", "--keys-file", writeFile(t, testKeySet(t, "k2")), "--switch-to-inline")
+	if exitCode(err) != exitConflict || strings.Contains(ta.err.String(), "Warning") {
+		t.Errorf("got %v, stderr %q", err, ta.err.String())
+	}
+	if source(fs.get("ci")) != sourceDiscovery {
+		t.Error("switched an issuer being deleted")
+	}
+}
+
+// TestSetKeysSwitchIsANoOpForPastedKeys: --switch-to-inline on an issuer that already has pasted keys only replaces
+// them, with no warning, so a script that always passes it keeps working.
+func TestSetKeysSwitchIsANoOpForPastedKeys(t *testing.T) {
+	fs := newFakeServer(t, newIssuer("ci", "https://ci.example.com", sourceInline))
+	fs.controller = reportReady("")
+	ta := newTestApp(fs, "")
+	if err := ta.run("issuer", "set-keys", "ci", "--keys-file", writeFile(t, testKeySet(t, "k2")), "--switch-to-inline"); err != nil {
+		t.Fatal(err)
+	}
+	if ta.err.String() != "" || !strings.Contains(ta.out.String(), "Issuer ci publishes 1 key(s): k2") {
+		t.Errorf("stderr %q, output %q", ta.err.String(), ta.out.String())
 	}
 }
 
@@ -974,18 +1059,17 @@ func equalJSON(a, b any) bool {
 
 var _ runtime.Object = (*unstructured.Unstructured)(nil)
 
-// The re-create command keeps the issuer's required claims and token lifetime, so following it as written accepts no
-// more tokens than the issuer did.
-func TestRecreateStepKeepsTheLimits(t *testing.T) {
-	u := withStatus(newIssuer("ci", "https://ci.example.com", sourceDiscovery), "", "Ready=False/KeySourceNotSupported")
-	_ = unstructured.SetNestedField(u.Object, map[string]any{"repository_owner_id": "1234", "aud_tenant": "a b"}, "spec", "requiredClaims")
-	_ = unstructured.SetNestedField(u.Object, "1h0m0s", "spec", "maxTokenLifetime")
-	ta := newTestApp(newFakeServer(t, u), "")
-	if err := ta.run("issuer", "show", "ci"); err != nil {
-		t.Fatal(err)
-	}
-	want := "--keys-file FILE --required-claim 'aud_tenant=a b' --required-claim repository_owner_id=1234 --max-token-lifetime 1h0m0s --project acme-prod"
-	if !strings.Contains(ta.out.String(), want) {
-		t.Errorf("output lacks %q:\n%s", want, ta.out.String())
+// No next step deletes the issuer: the keys go into the issuer that exists, so whatever names it by UID keeps working.
+func TestNoStepDeletesTheIssuer(t *testing.T) {
+	for _, reason := range []string{"KeySourceNotSupported", "KeySetStale"} {
+		u := withStatus(newIssuer("ci", "https://ci.example.com", sourceDiscovery), "", "Ready=False/"+reason)
+		ta := newTestApp(newFakeServer(t, u), "")
+		if err := ta.run("issuer", "show", "ci"); err != nil {
+			t.Fatal(err)
+		}
+		if out := ta.out.String(); strings.Contains(out, "issuer delete") || strings.Contains(out, "issuer create") ||
+			strings.Contains(out, "new UID") {
+			t.Errorf("%s: the step re-creates the issuer:\n%s", reason, out)
+		}
 	}
 }

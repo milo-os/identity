@@ -24,7 +24,7 @@ milo-iam issuer list [--watch]
 milo-iam issuer show NAME
 milo-iam issuer disable NAME [--no-wait] [--timeout DURATION]
 milo-iam issuer enable NAME [--no-wait] [--timeout DURATION] [--force]
-milo-iam issuer set-keys NAME --keys-file FILE [--no-wait] [--timeout DURATION]
+milo-iam issuer set-keys NAME --keys-file FILE [--switch-to-inline] [--no-wait] [--timeout DURATION]
 milo-iam issuer delete NAME [--yes]
 milo-iam version
 ```
@@ -45,9 +45,12 @@ An issuer's URL must equal its tokens' `iss` claim exactly. Its signing keys com
 | `--jwks-url URL` | a key set URL, for an issuer without a discovery document |
 | `--keys-file FILE` | public keys pasted in, as a JSON Web Key Set (`-` reads standard input) |
 
-Keys from a URL are fetched where the control plane's key fetching is on. Where it is off, the issuer reports
-`KeySourceNotSupported`, and its keys must be pasted. Pasted keys must be updated when the issuer rotates them, with
-`issuer set-keys`.
+Keys from a URL are fetched where the control plane's key fetching is on. Where it is off, an issuer with no fetched
+keys reports `KeySourceNotSupported`; one with fetched keys keeps them until the controller's grace ends (`Ready`,
+`KeySetFetchFailed`), then reports `KeySetStale`. Either way, paste its keys with `issuer set-keys --switch-to-inline`,
+which keeps the issuer, its UID, required claims and token lifetime; paste every key the issuer signs with now, since a
+token signed by a key left out is refused. The issuer then stops following its own key rotation. Pasted keys must be
+updated when the issuer rotates them, with `issuer set-keys`.
 
 ```bash
 # A Kubernetes cluster's issuer, with its public keys pasted in
@@ -114,10 +117,11 @@ client.
   repeats the file's content. When the API refuses a write that carries keys, the error gives the status code and
   the fields refused, never the server's message, which can repeat the keys. An empty `--keys-file` or `--jwks-url`
   is refused rather than read as unset.
-- **Rotating:** `set-keys` writes only the issuer it read. If the issuer is recreated, or its keys change, between the
-  read and the write, it changes nothing and exits 5. It fails (exit 7) when a key it sent isn't published in the
-  issuer's status. The default wait checks publication in status only: confirm the rollout to consumers before
-  switching signers (`--no-wait` skips even that check).
+- **Rotating:** `set-keys` refuses an issuer whose keys come from a URL unless `--switch-to-inline`, and then warns
+  that the issuer stops following its own rotation. It writes only the issuer it read. If the issuer is recreated, or
+  its keys change, between the read and the write, it changes nothing and exits 5. It fails (exit 7) when a key it
+  sent isn't published in the issuer's status. The default wait checks publication in status only: confirm the
+  rollout to consumers before switching signers (`--no-wait` skips even that check).
 - **One address, one enabled issuer:** `issuer create` and `issuer enable` refuse an address another enabled issuer in
   the project already has (exit 5), naming it, since consumers leave out both of two such issuers. A disabled one is no
   rival, so an issuer can be replaced: disable it, create the new one, then delete the old. `--force` skips the check,

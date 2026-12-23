@@ -91,7 +91,10 @@ Where its signing keys come from, one of:
                      as the issuer rotates its keys (issuer set-keys).
 
 Keys from a URL are fetched where the control plane's key fetching is on. Where
-it is off, the issuer reports KeySourceNotSupported, and its keys must be pasted.
+it is off, an issuer with no fetched keys reports KeySourceNotSupported; one
+with fetched keys keeps them until the controller's grace ends (Ready,
+KeySetFetchFailed), then reports KeySetStale. Either way, paste its keys with
+issuer set-keys --switch-to-inline, which keeps the issuer.
 
 The command returns once the issuer is registered. --wait waits until the
 controller reports on it, and fails unless the issuer is Ready.
@@ -752,9 +755,10 @@ func twinCheckError(err error, t *target) *cliError {
 
 func newIssuerSetKeysCommand(a *app) *cobra.Command {
 	var (
-		keysFile string
-		noWait   bool
-		timeout  time.Duration
+		keysFile       string
+		noWait         bool
+		timeout        time.Duration
+		switchToInline bool
 	)
 	cmd := &cobra.Command{
 		Use:   "set-keys NAME --keys-file FILE",
@@ -763,8 +767,14 @@ func newIssuerSetKeysCommand(a *app) *cobra.Command {
 
 Publish a new key before the issuer signs with it: send a key set holding both
 the old and the new key, and remove the old key once no live token needs it.
-Issuers whose keys come from a URL follow their own rotation; this command
-refuses them.
+
+An issuer whose keys come from a URL follows its own rotation, and this command
+refuses it unless --switch-to-inline. That switches it to the pasted keys in
+place, keeping its UID, required claims and token lifetime, and it then stops
+following its own rotation. Paste every key the issuer signs with now: a token
+signed by a key left out is refused. It is for a control plane that doesn't
+fetch keys from a URL. No issuer command switches it back to its URL; an edit
+of its spec.oidc.jwks through the API does.
 
 It waits until the controller reports on the new keys, and fails unless the
 issuer is Ready, unless --no-wait.`,
@@ -782,18 +792,24 @@ issuer is Ready, unless --no-wait.`,
 			if err != nil {
 				return getError(err, name, t)
 			}
-			if src := source(current); src != sourceInline {
-				return usageErrorf("issuer %s takes its keys from a URL (%s); set-keys replaces pasted keys only", name, src).
-					withFix("where the control plane fetches keys, they follow the issuer's own rotation. Where it doesn't " +
-						"(KeySourceNotSupported), see the issuer's next step: datumctl iam issuer show " + name + t.again())
+			src := source(current)
+			switching := src != sourceInline
+			if switching && !switchToInline {
+				return usageErrorf("issuer %s takes its keys from a URL (%s); set-keys replaces pasted keys", name, src).
+					withFix("where the control plane fetches keys, they follow the issuer's own rotation. To paste its keys " +
+						"instead, keeping the issuer, add --switch-to-inline; it then stops following its own rotation.")
 			}
 			raw, sent, err := readKeySet(keysFile, a.io.In)
 			if err != nil {
 				return err
 			}
-			u, err := patchKeys(cmd.Context(), ri, t, current, raw)
+			u, err := patchKeys(cmd.Context(), ri, t, current, raw, switching)
 			if err != nil {
 				return err
+			}
+			if switching {
+				_, _ = fmt.Fprintf(a.io.ErrOut, "Warning: issuer %s no longer follows its own key rotation: it accepts "+
+					"only the keys pasted, until you replace them with set-keys.\n", name)
 			}
 			if noWait {
 				return a.emit(u, func() error {
@@ -816,7 +832,11 @@ issuer is Ready, unless --no-wait.`,
 			}
 			return a.emit(u, func() error {
 				keys := publishedKeys(str(u, "status", "keySet"))
-				_, err := fmt.Fprintf(a.io.Out, "Issuer %s publishes %d key(s): %s\n", name, len(keys), kids(keys))
+				now := ""
+				if switching {
+					now = " now takes pasted keys, and"
+				}
+				_, err := fmt.Fprintf(a.io.Out, "Issuer %s%s publishes %d key(s): %s\n", name, now, len(keys), kids(keys))
 				return err
 			})
 		},
@@ -824,6 +844,8 @@ issuer is Ready, unless --no-wait.`,
 	cmd.Flags().StringVar(&keysFile, "keys-file", "", `A JSON Web Key Set file holding the issuer's public keys ("-" for standard input) (required)`)
 	cmd.Flags().BoolVar(&noWait, "no-wait", false, "Return once the keys are written")
 	cmd.Flags().DurationVar(&timeout, "timeout", defaultWait, "How long to wait for the controller")
+	cmd.Flags().BoolVar(&switchToInline, "switch-to-inline", false,
+		"Switch an issuer whose keys come from a URL to these pasted keys, keeping it; it stops following its own rotation")
 	_ = cmd.MarkFlagRequired("keys-file")
 	return cmd
 }
@@ -929,7 +951,7 @@ func unpublishedError(u *unstructured.Unstructured, sent []keyInfo, again string
 // version), so keys never land on an issuer recreated under the name, or over a rotation made since the read. A
 // conflict from a status write alone (the same issuer at the same generation) is retried from a fresh read.
 func patchKeys(ctx context.Context, ri dynamic.ResourceInterface, t *target, current *unstructured.Unstructured,
-	raw string) (*unstructured.Unstructured, error) {
+	raw string, switching bool) (*unstructured.Unstructured, error) {
 	name := current.GetName()
 	for attempt := 0; ; attempt++ {
 		// Write only on a precondition, and never to an issuer on its way out.
@@ -940,7 +962,12 @@ func patchKeys(ctx context.Context, ri dynamic.ResourceInterface, t *target, cur
 			return nil, newCLIError(exitError, fmt.Sprintf("the API returned issuer %s without a resource version, so its "+
 				"keys can't be replaced safely; nothing was written", name))
 		}
-		patch := map[string]any{"spec": map[string]any{"oidc": map[string]any{"jwks": map[string]any{"inline": raw}}}}
+		jwks := map[string]any{"inline": raw}
+		if switching {
+			// The API takes inline only with source Inline, and refuses explicitUrl beside it.
+			jwks["source"], jwks["explicitUrl"] = sourceInline, nil
+		}
+		patch := map[string]any{"spec": map[string]any{"oidc": map[string]any{"jwks": jwks}}}
 		patch["metadata"] = map[string]any{"resourceVersion": current.GetResourceVersion()}
 		body, err := json.Marshal(patch)
 		if err != nil {

@@ -2,8 +2,6 @@ package main
 
 import (
 	"fmt"
-	"sort"
-	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -125,23 +123,10 @@ func readyCell(u *unstructured.Unstructured) string {
 	return cell(u, condReady)
 }
 
-// sameLimits is the create flags that keep the issuer's required claims and token lifetime, so a re-created issuer
-// accepts no more tokens than this one does.
-func sameLimits(u *unstructured.Unstructured) string {
-	var b strings.Builder
-	claims, _, _ := unstructured.NestedMap(u.Object, "spec", "requiredClaims")
-	keys := make([]string, 0, len(claims))
-	for k := range claims {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		b.WriteString(" --required-claim " + shellQuote(fmt.Sprintf("%s=%v", k, claims[k])))
-	}
-	if d := str(u, "spec", "maxTokenLifetime"); d != "" {
-		b.WriteString(" --max-token-lifetime " + shellQuote(d))
-	}
-	return b.String()
+// switchStep is the command that pastes keys into an issuer whose keys come from a URL, keeping the issuer.
+func switchStep(name, again string) string {
+	return fmt.Sprintf("Switching it keeps its UID, required claims and token lifetime, and it stops following its own "+
+		"key rotation: datumctl iam issuer set-keys %s --keys-file FILE --switch-to-inline%s", name, again)
 }
 
 // nextStep says what to do about the issuer's state, or "" when nothing needs doing. Each step is safe to follow as
@@ -168,8 +153,13 @@ func nextStep(u *unstructured.Unstructured, again string) string {
 	switch ready.Reason {
 	case "DiscoveryFailed", "DiscoveryIssuerMismatch", "KeySetFetchFailed":
 		// Ready while the last keys are kept: the failed refresh comes before anything else, since the keys expire.
-		return "The last refresh of its keys failed (see the Ready message). The keys from the last successful fetch " +
+		step := "The last refresh of its keys failed (see the Ready message). The keys from the last successful fetch " +
 			"stay in use until the time the Ready message gives; fix what it names before then."
+		if ready.Reason == "KeySetFetchFailed" {
+			// Turning key fetching off reports this too, while the fetched keys last.
+			step += " Where key fetching is off, paste its keys before then. " + switchStep(name, again)
+		}
+		return step
 	case "KeysDropped":
 		return "Some keys were dropped (see the Ready message), so tokens they signed are refused."
 	}
@@ -182,12 +172,9 @@ func notReadyStep(u *unstructured.Unstructured, reason, again string) string {
 	name := u.GetName()
 	switch reason {
 	case "KeySourceNotSupported":
-		// An issuer that worked reaches this reason too, once fetching is turned off and its last keys run out, so the
-		// step names what re-creating it costs: whatever names it by UID must be made again.
-		return fmt.Sprintf("This control plane doesn't fetch keys from a URL: its key fetching is off. Until it is on, "+
-			"the issuer needs its public keys pasted. Re-creating it that way gives it a new UID, so whatever names this "+
-			"issuer by UID must then be made again: datumctl iam issuer delete %s%s, then issuer create %s --issuer-url "+
-			"%s --keys-file FILE%s%s", name, again, name, shellQuote(issuerURI(u)), sameLimits(u), again)
+		// Only an issuer with no fetched keys gets this; one whose fetched keys ran out gets KeySetStale.
+		return "This control plane doesn't fetch keys from a URL: its key fetching is off. Until it is on, the issuer " +
+			"needs its public keys pasted. " + switchStep(name, again)
 	case "NoUsableKeys":
 		if source(u) == sourceInline {
 			return fmt.Sprintf("None of the pasted keys can be used (see the Ready message). Fix the key set, then: "+
@@ -204,8 +191,10 @@ func notReadyStep(u *unstructured.Unstructured, reason, again string) string {
 	case "KeySetFetchFailed":
 		return "The key fetch failed (see the Ready message). Fix what it names; the controller retries on its own."
 	case "KeySetStale":
+		// It stays while key fetching is off, so the step covers both causes.
 		return "No key fetch has succeeded for longer than the controller keeps a key set, so the keys were cleared " +
-			"(see the Ready message). The next successful fetch restores them."
+			"(see the Ready message). Fix what it names, and the next successful fetch restores them. Where key " +
+			"fetching is off, there is no next fetch: paste its keys instead. " + switchStep(name, again)
 	case "Disabled":
 		return fmt.Sprintf("The issuer is disabled. To enable it: datumctl iam issuer enable %s%s", name, again)
 	}
