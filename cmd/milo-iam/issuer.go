@@ -599,9 +599,9 @@ func newIssuerDisabledCommand(a *app, disable bool) *cobra.Command {
 		timeout time.Duration
 		force   bool
 	)
-	verb, short, patch := "enable", "Enable a disabled issuer", `{"spec":{"disabled":null}}`
+	verb, short := "enable", "Enable a disabled issuer"
 	if disable {
-		verb, short, patch = "disable", "Disable an issuer, so its tokens are refused", `{"spec":{"disabled":true}}`
+		verb, short = "disable", "Disable an issuer, so its tokens are refused"
 	}
 	cmd := &cobra.Command{
 		Use:   verb + " NAME",
@@ -617,55 +617,16 @@ It waits until the controller reports on the change, unless --no-wait.`,
 				return err
 			}
 			var u *unstructured.Unstructured
-			if !disable && !force {
-				// Enable exactly the issuer checked: the patch carries the resourceVersion listed, and a conflict reads
-				// again, so one created under the name since, unchecked, is never enabled.
-				var checked types.UID
-				for attempt := 1; ; attempt++ {
-					list, err := ri.List(cmd.Context(), metav1.ListOptions{})
-					if err != nil {
-						return twinCheckError(err, t)
-					}
-					var seen *unstructured.Unstructured
-					for i := range list.Items {
-						if list.Items[i].GetName() == name {
-							seen = &list.Items[i]
-						}
-					}
-					switch {
-					case seen == nil:
-						return newCLIError(exitNotFound, fmt.Sprintf("no issuer %q in %s", name, t.where())).
-							withFix("list the project's issuers with: datumctl iam issuer list" + t.again())
-					case checked != "" && seen.GetUID() != checked:
-						return newCLIError(exitConflict, fmt.Sprintf("issuer %s was deleted and recreated while it was being "+
-							"enabled; nothing was enabled", name)).
-							withFix("see the new one with: datumctl iam issuer show " + name + t.again() + ", then enable it if it's the one meant.")
-					}
-					checked = seen.GetUID()
-					if uri := issuerURI(seen); uri != "" {
-						if twin := twinIssuer(list.Items, name, uri, true); twin != "" {
-							return twinError(twin, uri, t, "enable")
-						}
-					}
-					body := fmt.Sprintf(`{"metadata":{"resourceVersion":%q},"spec":{"disabled":null}}`, seen.GetResourceVersion())
-					u, err = ri.Patch(cmd.Context(), name, types.MergePatchType, []byte(body), metav1.PatchOptions{})
-					if apierrors.IsConflict(err) && attempt < 3 {
-						continue
-					}
-					if apierrors.IsConflict(err) {
-						return newCLIError(exitConflict, fmt.Sprintf("issuer %s kept changing while it was being enabled; "+
-							"nothing was enabled", name)).withFix("try again: datumctl iam issuer enable " + name + t.again())
-					}
-					if err != nil {
-						return getError(err, name, t)
-					}
-					break
+			if disable {
+				u, err = ri.Patch(cmd.Context(), name, types.MergePatchType, []byte(`{"spec":{"disabled":true}}`), metav1.PatchOptions{})
+				if err != nil {
+					err = getError(err, name, t)
 				}
 			} else {
-				u, err = ri.Patch(cmd.Context(), name, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
-				if err != nil {
-					return getError(err, name, t)
-				}
+				u, err = enableIssuer(cmd.Context(), ri, t, name, force)
+			}
+			if err != nil {
+				return err
 			}
 			if !noWait {
 				took := func(u *unstructured.Unstructured) bool { return specDisabled(u) == disable }
@@ -704,11 +665,85 @@ It waits until the controller reports on the change, unless --no-wait.`,
 
 It refuses while another enabled issuer in the project has the same address:
 consumers leave out both of two such issuers, so tokens from either stop
-working. The check reads the project's issuers first, so it can race.`
-		cmd.Flags().BoolVar(&force, "force", false, "Enable whichever issuer has the name, without reading the project's "+
-			"issuers first or checking its address")
+working. The check reads the project's issuers first, so it can race.
+
+It enables only the issuer it read: if the issuer is edited or recreated
+meanwhile, it changes nothing.`
+		cmd.Flags().BoolVar(&force, "force", false, "Enable it even when another enabled issuer has the same address; both then stop working")
 	}
 	return cmd
+}
+
+// enableIssuer enables the issuer called name, exactly as it was first read: the patch carries the resourceVersion read,
+// and after a conflict it reads again and goes on only if the issuer is still the same one with the same spec, as after
+// a status write. So a spec edited since, or an issuer created under the name since, is never enabled unseen. It refuses
+// an address another enabled issuer has, unless force.
+func enableIssuer(ctx context.Context, ri dynamic.ResourceInterface, t *target, name string, force bool) (*unstructured.Unstructured, error) {
+	const nothing = "nothing was enabled"
+	show := "datumctl iam issuer show " + name + t.again()
+	var first *unstructured.Unstructured
+	for attempt := 1; ; attempt++ {
+		seen, err := readToEnable(ctx, ri, t, name, force)
+		if err != nil {
+			return nil, err
+		}
+		if first == nil {
+			first = seen
+		}
+		switch {
+		case seen.GetUID() != first.GetUID():
+			return nil, newCLIError(exitConflict, fmt.Sprintf("issuer %s was deleted and recreated while it was being enabled; %s", name, nothing)).
+				withFix("see the new one with: " + show + ", then enable it if it's the one meant.")
+		case seen.GetGeneration() != first.GetGeneration():
+			return nil, newCLIError(exitConflict, fmt.Sprintf("issuer %s changed while it was being enabled (generation %d, now %d); %s",
+				name, first.GetGeneration(), seen.GetGeneration(), nothing)).
+				withFix("check the change with: " + show + ", then enable it if it's still right.")
+		case seen.GetResourceVersion() == "":
+			return nil, newCLIError(exitError, fmt.Sprintf("the API returned issuer %s without a resource version, so it can't be "+
+				"enabled safely; %s", name, nothing))
+		}
+		body := fmt.Sprintf(`{"metadata":{"resourceVersion":%q},"spec":{"disabled":null}}`, seen.GetResourceVersion())
+		u, err := ri.Patch(ctx, name, types.MergePatchType, []byte(body), metav1.PatchOptions{})
+		switch {
+		case err == nil:
+			return u, nil
+		case !apierrors.IsConflict(err):
+			return nil, getError(err, name, t)
+		case attempt >= 3:
+			return nil, newCLIError(exitConflict, fmt.Sprintf("issuer %s kept changing while it was being enabled; %s", name, nothing)).
+				withFix("try again: datumctl iam issuer enable " + name + t.again())
+		}
+	}
+}
+
+// readToEnable reads the issuer called name, and refuses it when another enabled issuer has its address. With force it
+// reads only that issuer, so it needs no right to list the others.
+func readToEnable(ctx context.Context, ri dynamic.ResourceInterface, t *target, name string, force bool) (*unstructured.Unstructured, error) {
+	if force {
+		u, err := ri.Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return nil, getError(err, name, t)
+		}
+		return u, nil
+	}
+	list, err := ri.List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, twinCheckError(err, t)
+	}
+	for i := range list.Items {
+		u := &list.Items[i]
+		if u.GetName() != name {
+			continue
+		}
+		if uri := issuerURI(u); uri != "" {
+			if twin := twinIssuer(list.Items, name, uri, true); twin != "" {
+				return nil, twinError(twin, uri, t, "enable")
+			}
+		}
+		return u, nil
+	}
+	return nil, newCLIError(exitNotFound, fmt.Sprintf("no issuer %q in %s", name, t.where())).
+		withFix("list the project's issuers with: datumctl iam issuer list" + t.again())
 }
 
 // twinIssuer names another issuer in items with the address uri, compared exactly, as consumers compare it, and not
@@ -1015,7 +1050,8 @@ func keyWriteError(err error, name string, t *target) *cliError {
 			withFix("run `datumctl login`, or check the credentials in your kubeconfig.").withCause(err)
 	case 403:
 		return newCLIError(exitForbidden, "not authorized; the server's message isn't shown, since it can repeat the keys sent").
-			withFix("check the project, and that your role in it covers workload identity issuers.").withCause(err)
+			withFix("check the project, and that your role in it covers workload identity issuers. A service that uses the " +
+				"project's issuers can also ask for a permission of its own; an owner of the project can tell you.").withCause(err)
 	case 404:
 		return getError(err, name, t)
 	}

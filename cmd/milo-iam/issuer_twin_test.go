@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -151,48 +153,133 @@ func TestDisableAndEnableBesideADisabledTwin(t *testing.T) {
 // between enable's read and its patch.
 func onFirstPatch(fs *fakeServer, change func()) {
 	done := false
-	fs.client.PrependReactor("patch", "workloadidentityissuers", func(clienttesting.Action) (bool, runtime.Object, error) {
+	onEveryPatch(fs, func() {
 		if !done {
 			done = true
 			change()
 		}
+	})
+}
+
+func onEveryPatch(fs *fakeServer, change func()) {
+	fs.client.PrependReactor("patch", "workloadidentityissuers", func(clienttesting.Action) (bool, runtime.Object, error) {
+		change()
 		return false, nil, nil
 	})
 }
 
-// enable checks one issuer and patches it by its resourceVersion, so an issuer created under the name after the
-// check, unchecked, is never enabled.
-func TestEnableEnablesOnlyTheIssuerItChecked(t *testing.T) {
-	fs := newFakeServer(t, disabledIssuer(newIssuer("new", twinURI, sourceDiscovery)))
-	onFirstPatch(fs, func() {
-		_ = fs.client.Tracker().Delete(issuerGVR, "", "new")
-		b := disabledIssuer(newIssuer("new", twinURI, sourceDiscovery))
-		b.SetUID("uid-replacement")
-		b.SetResourceVersion(fs.nextRV())
-		_ = fs.client.Tracker().Create(issuerGVR, b, "")
-	})
-	ce := toCLIError(newTestApp(fs, "").run("issuer", "enable", "new", "--no-wait"))
-	if ce.code != exitConflict || !strings.Contains(ce.msg, "deleted and recreated while it was being enabled") {
-		t.Fatalf("got %d %q", ce.code, ce.msg)
-	}
-	if got := fs.get("new"); got.GetUID() != "uid-replacement" || !specDisabled(got) {
-		t.Errorf("the replacement: uid %s, disabled %v", got.GetUID(), specDisabled(got))
+// rewrite stores the issuer called name again after change, under a new resourceVersion.
+func rewrite(fs *fakeServer, name string, change func(u *unstructured.Unstructured)) {
+	u := fs.get(name).DeepCopy()
+	change(u)
+	u.SetResourceVersion(fs.nextRV())
+	_ = fs.client.Tracker().Update(issuerGVR, u, "")
+}
+
+// enable patches the issuer it read, by its resourceVersion. So one recreated or edited since the read, whose spec
+// nobody looked at, is never enabled; a status write only means reading again. --force skips the check for another
+// issuer with the same address, and none of this.
+func TestEnableEnablesOnlyTheIssuerItRead(t *testing.T) {
+	statusWrite := func(fs *fakeServer) { rewrite(fs, "new", func(*unstructured.Unstructured) {}) }
+	for _, tc := range []struct {
+		name     string
+		change   func(fs *fakeServer)
+		every    bool
+		wantCode int
+		want     string
+		patches  int
+	}{
+		{"recreated", func(fs *fakeServer) {
+			_ = fs.client.Tracker().Delete(issuerGVR, "", "new")
+			b := disabledIssuer(newIssuer("new", twinURI, sourceDiscovery))
+			b.SetUID("uid-replacement")
+			b.SetResourceVersion(fs.nextRV())
+			_ = fs.client.Tracker().Create(issuerGVR, b, "")
+		}, false, exitConflict, "deleted and recreated while it was being enabled; nothing was enabled", 1},
+		{"edited", func(fs *fakeServer) {
+			rewrite(fs, "new", func(u *unstructured.Unstructured) {
+				_ = unstructured.SetNestedStringMap(u.Object, map[string]string{"team": "other"}, "spec", "requiredClaims")
+				u.SetGeneration(u.GetGeneration() + 1)
+			})
+		}, false, exitConflict, "changed while it was being enabled (generation 1, now 2); nothing was enabled", 1},
+		{"a status write", statusWrite, false, exitOK, "", 2},
+		{"status writes without end", statusWrite, true, exitConflict, "kept changing while it was being enabled; nothing was enabled", 3},
+		{"deleted", func(fs *fakeServer) { _ = fs.client.Tracker().Delete(issuerGVR, "", "new") }, false, exitNotFound, "", 1},
+	} {
+		for _, force := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, force %v", tc.name, force), func(t *testing.T) {
+				fs := newFakeServer(t, disabledIssuer(newIssuer("new", twinURI, sourceDiscovery)))
+				hook := onFirstPatch
+				if tc.every {
+					hook = onEveryPatch
+				}
+				hook(fs, func() { tc.change(fs) })
+				args := []string{"issuer", "enable", "new", "--no-wait"}
+				if force {
+					args = append(args, "--force")
+				}
+				err := newTestApp(fs, "").run(args...)
+				if exitCode(err) != tc.wantCode || (tc.want != "" && !strings.Contains(err.Error(), tc.want)) {
+					t.Fatalf("got exit %d, %v", exitCode(err), err)
+				}
+				if n := wrote(fs, "patch"); n != tc.patches {
+					t.Errorf("sent %d patches, want %d", n, tc.patches)
+				}
+				if tc.wantCode != exitNotFound && specDisabled(fs.get("new")) != (tc.wantCode != exitOK) {
+					t.Errorf("disabled is %v after exit %d", specDisabled(fs.get("new")), exitCode(err))
+				}
+				if n := wrote(fs, "list"); force && n != 0 {
+					t.Errorf("--force listed the issuers %d times", n)
+				}
+			})
+		}
 	}
 }
 
-// A write that leaves the issuer the same one, such as the controller's status, only means reading again.
-func TestEnableReadsAgainAfterAStatusWrite(t *testing.T) {
-	fs := newFakeServer(t, disabledIssuer(newIssuer("new", twinURI, sourceDiscovery)))
-	onFirstPatch(fs, func() {
-		u := fs.get("new").DeepCopy()
-		u.SetResourceVersion(fs.nextRV())
-		_ = fs.client.Tracker().Update(issuerGVR, u, "")
-	})
-	if err := newTestApp(fs, "").run("issuer", "enable", "new", "--no-wait"); err != nil {
+// Without a resourceVersion the patch would carry no precondition, so nothing is sent.
+func TestEnableNeedsAResourceVersion(t *testing.T) {
+	for _, args := range [][]string{{"issuer", "enable", "new", "--no-wait"}, {"issuer", "enable", "new", "--no-wait", "--force"}} {
+		u := disabledIssuer(newIssuer("new", twinURI, sourceDiscovery))
+		u.SetResourceVersion("")
+		fs := newFakeServer(t, u)
+		if err := newTestApp(fs, "").run(args...); exitCode(err) != exitError || wrote(fs, "patch") != 0 {
+			t.Errorf("%v: got %v after %d patches", args, err, wrote(fs, "patch"))
+		}
+	}
+}
+
+// Disabling is the way to stop an issuer in a hurry: one write, and nothing read first.
+func TestDisableReadsNothingFirst(t *testing.T) {
+	fs := newFakeServer(t, newIssuer("ci", twinURI, sourceDiscovery))
+	if err := newTestApp(fs, "").run("issuer", "disable", "ci", "--no-wait"); err != nil {
 		t.Fatal(err)
 	}
-	if specDisabled(fs.get("new")) {
-		t.Errorf("still disabled")
+	if got := fs.client.Actions(); len(got) != 1 || got[0].GetVerb() != "patch" {
+		t.Errorf("sent %v", got)
+	}
+}
+
+// A service that uses the issuers can refuse a change to one, over a permission its own roles give. enable shows the
+// server's reason. A write that carries keys hides it, so its advice must not say the issuer role is all there is.
+func TestARefusalByAPolicySaysWhereToLook(t *testing.T) {
+	const reason = "example.use on the project is required to change an issuer"
+	refuse := func(fs *fakeServer) {
+		fs.client.PrependReactor("patch", "workloadidentityissuers", func(clienttesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(issuerGVR.GroupResource(), "ci", errors.New(reason))
+		})
+	}
+	for _, args := range [][]string{{"issuer", "enable", "ci"}, {"issuer", "enable", "ci", "--force"}} {
+		fs := newFakeServer(t, disabledIssuer(newIssuer("ci", twinURI, sourceInline)))
+		refuse(fs)
+		if ce := toCLIError(newTestApp(fs, "").run(args...)); ce.code != exitForbidden || !strings.Contains(ce.msg, reason) {
+			t.Errorf("%v: got %d %q", args, ce.code, ce.msg)
+		}
+	}
+	fs := newFakeServer(t, newIssuer("ci", twinURI, sourceInline))
+	refuse(fs)
+	ce := toCLIError(newTestApp(fs, "").run("issuer", "set-keys", "ci", "--keys-file", writeFile(t, testKeySet(t, "k1"))))
+	if ce.code != exitForbidden || strings.Contains(ce.msg+ce.fix, reason) || !strings.Contains(ce.fix, "a permission of its own") {
+		t.Errorf("set-keys: got %d %q, fix %q", ce.code, ce.msg, ce.fix)
 	}
 }
 
