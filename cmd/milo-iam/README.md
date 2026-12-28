@@ -124,9 +124,11 @@ client.
   rollout to consumers before switching signers (`--no-wait` skips even that check).
 - **One address, one enabled issuer:** `issuer create` and `issuer enable` refuse an address another enabled issuer in
   the project already has (exit 5), naming it, since consumers leave out both of two such issuers. A disabled one is no
-  rival, so an issuer can be replaced: disable it, create the new one, then delete the old. `--force` skips the check,
-  a failed read of the issuers fails the command, and `--dry-run` checks nothing. The check reads first, so two
-  commands at once can both pass it.
+  rival, so an issuer can be replaced: disable it, create the new one, then delete the old. `--force` skips this check
+  and no other, a failed read of the issuers fails the command, and `--dry-run` checks nothing. The check reads first,
+  so two commands at once can both pass it.
+- **Enabling:** `issuer enable` enables only the issuer it read, `--force` included. If the issuer is edited or
+  recreated between the read and the write, it changes nothing and exits 5.
 - **Deleting:** `issuer delete` asks you to type the issuer's name. Without a terminal, it refuses unless `--yes`.
   It deletes only the issuer it read, not one recreated under the same name meanwhile.
 - **Waiting:** `disable`, `enable`, `set-keys` and `create --wait` wait until the controller reports on the change
