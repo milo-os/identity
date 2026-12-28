@@ -18,10 +18,13 @@ jobs:
     with:
       skip: test,docker
       # The repository is the plugin, so every package is tested, with the race detector: the waits and the watch
-      # run goroutines.
+      # run goroutines. NOTICE, which every release archive carries, must match the modules built in.
       run: |
         go vet ./...
         go test -race -count=1 -timeout 5m ./...
+        ./scripts/licenses/notice.sh
+        git ls-files --error-unmatch -- NOTICE >/dev/null && git diff --exit-code -- NOTICE ||
+          { echo '::error file=NOTICE::missing or out of date; run task notice and commit it'; exit 1; }
 
   lint:
     name: golangci-lint

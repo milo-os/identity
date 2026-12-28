@@ -52,6 +52,7 @@ source.
 task plugin:build   # builds bin/milo-iam
 task test           # go vet, then every test with the race detector
 task lint           # golangci-lint; CI uses v2.16
+task notice         # regenerates NOTICE; CI fails when a dependency change leaves it out of date
 ```
 
 CI runs on pull requests and on pushes to `main`. Publishing a GitHub release builds the binaries for Linux, macOS and
@@ -59,4 +60,5 @@ Windows (see the plugin's README, "Release").
 
 ## License
 
-Apache License 2.0; see [`LICENSE`](LICENSE).
+Apache License 2.0; see [`LICENSE`](LICENSE). The licenses of the modules built into the plugin are in
+[`NOTICE`](NOTICE).
