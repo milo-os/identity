@@ -25,7 +25,11 @@ jobs:
           fetch-depth: 0
 
       - name: Install Syft CLI
-        run: curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sudo sh -s -- -b /usr/local/bin
+        # The action runs the pinned Syft release's own installer, which checks the download against that release's
+        # checksums, and puts syft on the PATH for GoReleaser.
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          syft-version: v1.57.2
 
       - name: Set up Go
         uses: actions/setup-go@v7
