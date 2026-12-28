@@ -20,14 +20,29 @@ Commands act on datumctl's active project, or the one chosen with `--project`. T
 `iam.miloapis.com/v1alpha1` API (`WorkloadIdentityIssuer`), so the project's control plane must serve that kind.
 
 The commands, how the plugin reaches the API, its output and exit codes, and its safety checks are in
-[`cmd/milo-iam/README.md`](cmd/milo-iam/README.md).
+[the plugin's README](https://github.com/milo-os/identity/blob/main/cmd/milo-iam/README.md).
 
 ## Install
 
-No release has been published yet, so build from source:
+Look for `iam` in Milo's plugin catalog:
 
-- **With datumctl:** build the binary (below) and put `milo-iam` on your `PATH`. datumctl runs a plugin found on
-  `PATH` once you have trusted it, and says how the first time.
+```bash
+datumctl plugin index add milo-os milo-os/cli-plugins   # the first time; it asks if you trust the catalog
+datumctl plugin index update milo-os                    # after that, to see what's new
+datumctl plugin search iam
+```
+
+If it's listed there, install it:
+
+```bash
+datumctl plugin install milo-os/iam
+```
+
+If it isn't, or to try a change, build it (below) from a checkout of this repository. A release archive doesn't hold the
+source.
+
+- **With datumctl:** put `milo-iam` on your `PATH`. datumctl runs a plugin found on `PATH` once you have trusted it, and
+  says how the first time.
 - **Without datumctl:** run `bin/milo-iam` directly with `--kubeconfig` and `--project`, to reach a control plane you
   have a kubeconfig for.
 
@@ -37,6 +52,7 @@ No release has been published yet, so build from source:
 task plugin:build   # builds bin/milo-iam
 task test           # go vet, then every test with the race detector
 task lint           # golangci-lint; CI uses v2.16
+task notice         # regenerates NOTICE; CI fails when a dependency change leaves it out of date
 ```
 
 CI runs on pull requests and on pushes to `main`. Publishing a GitHub release builds the binaries for Linux, macOS and
@@ -44,4 +60,5 @@ Windows (see the plugin's README, "Release").
 
 ## License
 
-Apache License 2.0; see [`LICENSE`](LICENSE).
+Apache License 2.0; see [`LICENSE`](LICENSE). The licenses of the modules built into the plugin are in
+[`NOTICE`](NOTICE).

@@ -2,6 +2,8 @@ module go.miloapis.com/identity
 
 go 1.26.0
 
+toolchain go1.27.5
+
 require (
 	github.com/spf13/cobra v1.10.2
 	go.datum.net/datumctl v0.25.0
